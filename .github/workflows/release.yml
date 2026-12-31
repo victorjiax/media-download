@@ -165,24 +165,24 @@ jobs:
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path "release_dist/latest.json" -Encoding UTF8
 
           # 5. Generate structured bilingual Release Notes with package selection guide & SmartScreen note
-          $releaseNotes = @'
-## MediaDownload __TAG__ (Windows x64)
-
-### Package Selection / 版本选择建议
-
-| Package / 安装包 | Recommended For / 适用人群 | Highlights / 说明 |
-| --- | --- | --- |
-| **`__SETUP__`** | Standard Install / 常规安装用户 | Windows NSIS 安装包，带开始菜单快捷方式与内置自动更新 |
-| **`__LIGHT__`** | Portable Light / 轻量便携用户（推荐） | 约 12 MB 解压即用，配置与下载默认保存同级 `config/`、`downloads/`，首次按需一键下载引擎 |
-| **`__FULL__`** | Full Offline / 完整离线开箱即用 | 内置官方 `yt-dlp`、`gallery-dl`、`ffmpeg`、`tg-engine`，解压即用无需再下引擎 |
-
-> **Windows SmartScreen Note / 首次运行提示**
-> 本项目为个人免费开源软件，暂未购买商业 EV 代码签名证书。若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息 (More info) → 仍要运行 (Run anyway)」** 即可；所有安装包均在 GitHub Actions 公开构建并附带 `SHA256SUMS.txt` 校验清单，可在 PowerShell 中运行 `Get-FileHash <文件名> -Algorithm SHA256` 核对。
-
-Full changelog / 完整更新日志：[CHANGELOG.md](https://github.com/__REPO__/blob/main/CHANGELOG.md)
-'@
-          $releaseNotes = $releaseNotes.Replace('__TAG__', $tag).Replace('__SETUP__', $setupName).Replace('__LIGHT__', $lightName).Replace('__FULL__', $fullName).Replace('__REPO__', $repo)
-          Set-Content -Path "release_dist/RELEASE_NOTES.md" -Value $releaseNotes -Encoding UTF8
+          $bt = [char]96
+          $releaseLines = @(
+            "## MediaDownload $tag (Windows x64)",
+            "",
+            "### Package Selection / 版本选择建议",
+            "",
+            "| Package / 安装包 | Recommended For / 适用人群 | Highlights / 说明 |",
+            "| --- | --- | --- |",
+            "| **${bt}${setupName}${bt}** | Standard Install / 常规安装用户 | Windows NSIS 安装包，带开始菜单快捷方式与内置自动更新 |",
+            "| **${bt}${lightName}${bt}** | Portable Light / 轻量便携用户（推荐） | 约 12 MB 解压即用，配置与下载默认保存同级 ${bt}config/${bt}、${bt}downloads/${bt}，首次按需一键下载引擎 |",
+            "| **${bt}${fullName}${bt}** | Full Offline / 完整离线开箱即用 | 内置官方 ${bt}yt-dlp${bt}、${bt}gallery-dl${bt}、${bt}ffmpeg${bt}、${bt}tg-engine${bt}，解压即用无需再下引擎 |",
+            "",
+            "> **Windows SmartScreen Note / 首次运行提示**",
+            "> 本项目为个人免费开源软件，暂未购买商业 EV 代码签名证书。若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息 (More info) → 仍要运行 (Run anyway)」** 即可；所有安装包均在 GitHub Actions 公开构建并附带 ${bt}SHA256SUMS.txt${bt} 校验清单，可在 PowerShell 中运行 ${bt}Get-FileHash <文件名> -Algorithm SHA256${bt} 核对。",
+            "",
+            "Full changelog / 完整更新日志：[CHANGELOG.md](https://github.com/$repo/blob/main/CHANGELOG.md)"
+          )
+          Set-Content -Path "release_dist/RELEASE_NOTES.md" -Value ($releaseLines -join [Environment]::NewLine) -Encoding UTF8
 
       - name: Upload GitHub Release Assets
         uses: softprops/action-gh-release@v2
