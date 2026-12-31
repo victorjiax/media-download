@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Go Sidecar build artifacts
+sidecars/tg-engine/tg-engine
+sidecars/tg-engine/tg-engine.exe
+
+# Runtime / User secrets & local data (NEVER commit!)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.session
+cookies.txt
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,420 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ClipboardCheck,
+  Download,
+  Globe,
+  RefreshCw,
+  Send,
+  Settings,
+  ShieldAlert,
+} from "lucide-react";
+import { getDict } from "./i18n";
+import { api, formatSpeed, isTauriRuntime } from "./lib/api";
+import { QueuePage } from "./pages/QueuePage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { SubscriptionsPage } from "./pages/SubscriptionsPage";
+import { TelegramPage } from "./pages/TelegramPage";
+import { WebStreamPage } from "./pages/WebStreamPage";
+import { XPage } from "./pages/XPage";
+import type { AppBootstrapInfo, AppSettings, DownloadTaskRecord, NavPage } from "./types";
+
+const DEFAULT_SETTINGS: AppSettings = {
+  downloadDir: "Downloads/MediaVault",
+  namingTemplate: "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}",
+  proxyUrl: "",
+  maxConcurrentDownloads: 3,
+  xRequestDelayMs: 1200,
+  tgWorkers: 8,
+  clipboardWatch: true,
+  closeToTray: true,
+  language: "zh",
+  theme: "system",
+  exportMetadata: false,
+  gifToRealGif: false,
+  skipArchived: true,
+  disclaimerAccepted: false,
+  cookieMode: "file",
+  cookieBrowser: "firefox",
+  tgApiId: null,
+  customYtdlpPath: "",
+  customGallerydlPath: "",
+  customFfmpegPath: "",
+};
+
+export function App() {
+  const [page, setPage] = useState<NavPage>("x");
+  const [bootstrap, setBootstrap] = useState<AppBootstrapInfo>({
+    settings: DEFAULT_SETTINGS,
+    isPortable: false,
+    dataDir: "",
+    archiveCount: 0,
+    hasXCookie: false,
+    hasTgApiHash: false,
+  });
+  const [tasks, setTasks] = useState<DownloadTaskRecord[]>([]);
+  const [toast, setToast] = useState<string>("");
+  const [clipboardAlert, setClipboardAlert] = useState<{ url: string; platform: "X" | "TG" | "WEB" } | null>(null);
+  const [prefill, setPrefill] = useState<{ target: NavPage; url: string } | null>(null);
+
+  const settings = bootstrap.settings;
+  const t = getDict(settings.language);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 3200);
+  }, []);
+
+  const refreshBootstrap = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const info = await api.getBootstrapInfo();
+      setBootstrap(info);
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [showToast]);
+
+  const refreshTasks = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      setTasks(await api.listDownloadTasks());
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  // Theme sync (System / Light / Dark)
+  useEffect(() => {
+    const apply = () => {
+      const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const isDark = settings.theme === "dark" || (settings.theme === "system" && prefersDark);
+      document.documentElement.classList.toggle("dark", isDark);
+    };
+    apply();
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [settings.theme]);
+
+  useEffect(() => {
+    refreshBootstrap();
+    refreshTasks();
+    if (!isTauriRuntime()) return;
+
+    const unsubs: Array<() => void> = [];
+    api
+      .listenEvent<DownloadTaskRecord>("queue:updated", (updated) => {
+        setTasks((prev) => {
+          const idx = prev.findIndex((x) => x.id === updated.id);
+          if (idx === -1) return [updated, ...prev];
+          const copy = [...prev];
+          copy[idx] = updated;
+          return copy;
+        });
+      })
+      .then((u) => unsubs.push(u));
+
+    api
+      .listenEvent<{ task_id: string; downloaded: number; total: number; speed_bps: number; percent: number }>(
+        "tg:progress",
+        (p) => {
+          setTasks((prev) =>
+            prev.map((item) =>
+              item.id === p.task_id
+                ? {
+                    ...item,
+                    progress: p.percent,
+                    speedBps: p.speed_bps,
+                    downloadedBytes: p.downloaded,
+                    sizeBytes: p.total,
+                  }
+                : item
+            )
+          );
+        }
+      )
+      .then((u) => unsubs.push(u));
+
+    api
+      .listenEvent<{ url: string; platform: "X" | "TG" | "WEB" }>("clipboard:url_detected", (ev) => {
+        setClipboardAlert(ev);
+      })
+      .then((u) => unsubs.push(u));
+
+    return () => unsubs.forEach((u) => u());
+  }, [refreshBootstrap, refreshTasks]);
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    try {
+      if (isTauriRuntime()) {
+        await api.saveSettings(next);
+      }
+      setBootstrap((prev) => ({ ...prev, settings: next }));
+      showToast(next.language === "zh" ? "设置已保存" : "Settings saved");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const activeTasks = tasks.filter((x) => x.status === "running");
+  const totalSpeed = activeTasks.reduce((acc, x) => acc + (x.speedBps || 0), 0);
+
+  return (
+    <div className="min-h-screen flex flex-col bg-bg text-fg">
+      {/* Top Status Header */}
+      <header className="h-11 px-3 border-b border-border bg-sidebar flex items-center justify-between gap-3 shrink-0 select-none">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-6 h-6 rounded-md bg-primary text-primary-fg flex items-center justify-center font-bold text-xs shadow-sm">
+            MV
+          </div>
+          <span className="font-semibold text-sm tracking-tight">{t.appName}</span>
+          {bootstrap.isPortable && (
+            <span className="px-1.5 py-0.5 rounded text-[11px] bg-secondary text-muted border border-border">
+              {t.portableBadge}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            onClick={() => handleSaveSettings({ ...settings, clipboardWatch: !settings.clipboardWatch })}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-card border transition cursor-pointer ${
+              settings.clipboardWatch
+                ? "border-primary text-primary"
+                : "border-border text-muted"
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">
+              {settings.clipboardWatch ? t.header.clipboardOn : t.header.clipboardOff}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setPage("settings")}
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-card border border-border hover:border-primary cursor-pointer"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                settings.proxyUrl ? "bg-success" : "bg-muted"
+              }`}
+            />
+            <span className="font-mono text-muted">
+              {settings.proxyUrl || t.header.proxyUnset}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setPage("queue")}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-card border border-border hover:border-primary cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-primary" />
+            <span className="font-mono tabular-nums font-medium">{formatSpeed(totalSpeed)}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="flex flex-1 min-h-0 flex-col md:flex-row">
+        {/* Navigation Rail */}
+        <aside className="md:w-56 border-b md:border-b-0 md:border-r border-border bg-sidebar flex md:flex-col justify-between p-2 gap-1 shrink-0 overflow-x-auto">
+          <nav className="flex md:flex-col gap-1 min-w-max md:min-w-0">
+            {[
+              { id: "x" as NavPage, label: t.nav.x, icon: <span className="font-bold text-sm w-4 text-center">𝕏</span> },
+              { id: "tg" as NavPage, label: t.nav.tg, icon: <Send className="w-4 h-4" /> },
+              { id: "web" as NavPage, label: t.nav.web, icon: <Globe className="w-4 h-4" /> },
+              { id: "subs" as NavPage, label: t.nav.subs, icon: <RefreshCw className="w-4 h-4" /> },
+              {
+                id: "queue" as NavPage,
+                label: t.nav.queue,
+                icon: <Download className="w-4 h-4" />,
+                badge: activeTasks.length,
+              },
+              { id: "settings" as NavPage, label: t.nav.settings, icon: <Settings className="w-4 h-4" /> },
+            ].map((item) => {
+              const active = page === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setPage(item.id)}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition cursor-pointer ${
+                    active
+                      ? "bg-primary/15 text-primary font-semibold"
+                      : "text-muted hover:bg-secondary hover:text-fg"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </span>
+                  {item.badge ? (
+                    <span className="px-1.5 py-0.5 text-xs rounded-full bg-primary text-primary-fg font-mono">
+                      {item.badge}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="hidden md:block pt-3 border-t border-border text-xs">
+            <div className="px-2.5 py-2 rounded-lg bg-card border border-border space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-muted">X Cookie</span>
+                <span className={bootstrap.hasXCookie ? "text-success font-medium" : "text-warning"}>
+                  {bootstrap.hasXCookie ? "OK" : "—"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted">{t.header.archiveCount}</span>
+                <span className="font-mono">{bootstrap.archiveCount}</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main Content */}
+        <main className="flex-1 min-w-0 bg-content overflow-y-auto flex flex-col">
+          {page === "x" && (
+            <XPage
+              t={t}
+              settings={settings}
+              prefillUrl={prefill?.target === "x" ? prefill.url : undefined}
+              onConsumePrefill={() => setPrefill(null)}
+              onNotify={showToast}
+              onNavigateQueue={() => setPage("queue")}
+            />
+          )}
+          {page === "tg" && (
+            <TelegramPage
+              t={t}
+              prefillUrl={prefill?.target === "tg" ? prefill.url : undefined}
+              onConsumePrefill={() => setPrefill(null)}
+              onNotify={showToast}
+              onNavigateQueue={() => setPage("queue")}
+            />
+          )}
+          {page === "web" && (
+            <WebStreamPage
+              t={t}
+              prefillUrl={prefill?.target === "web" ? prefill.url : undefined}
+              onConsumePrefill={() => setPrefill(null)}
+              onNotify={showToast}
+              onNavigateQueue={() => setPage("queue")}
+            />
+          )}
+          {page === "subs" && (
+            <SubscriptionsPage
+              t={t}
+              onNotify={showToast}
+              onNavigateQueue={() => setPage("queue")}
+            />
+          )}
+          {page === "queue" && (
+            <QueuePage t={t} tasks={tasks} onRefresh={refreshTasks} onNotify={showToast} />
+          )}
+          {page === "settings" && (
+            <SettingsPage
+              t={t}
+              settings={settings}
+              hasXCookie={bootstrap.hasXCookie}
+              hasTgApiHash={bootstrap.hasTgApiHash}
+              onSaveSettings={handleSaveSettings}
+              onRefreshBootstrap={refreshBootstrap}
+              onNotify={showToast}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Clipboard Auto-Detected URL Floating Prompt */}
+      {clipboardAlert && (
+        <div className="fixed bottom-5 right-5 z-40 max-w-sm w-full bg-card border border-primary rounded-xl p-3.5 shadow-xl space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-primary">
+              {t.clipboardPopup.detected} ({clipboardAlert.platform})
+            </span>
+            <button
+              onClick={() => setClipboardAlert(null)}
+              className="text-muted hover:text-fg cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="text-xs font-mono text-muted truncate">{clipboardAlert.url}</div>
+          <div className="flex justify-end gap-2 text-xs">
+            <button
+              onClick={() => setClipboardAlert(null)}
+              className="px-2.5 py-1 rounded bg-secondary cursor-pointer"
+            >
+              {t.clipboardPopup.dismiss}
+            </button>
+            <button
+              onClick={() => {
+                const target: NavPage =
+                  clipboardAlert.platform === "X"
+                    ? "x"
+                    : clipboardAlert.platform === "TG"
+                    ? "tg"
+                    : "web";
+                setPrefill({ target, url: clipboardAlert.url });
+                setPage(target);
+                setClipboardAlert(null);
+              }}
+              className="px-3 py-1 rounded bg-primary text-primary-fg font-medium cursor-pointer"
+            >
+              {t.clipboardPopup.openAndInspect}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* First-Run Legal Disclaimer & Compliance Modal */}
+      {!settings.disclaimerAccepted && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-card border border-border rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-warning shrink-0" />
+              <h2 className="text-base font-bold">{t.disclaimer.title}</h2>
+            </div>
+            <div className="space-y-2.5 text-xs text-muted leading-relaxed">
+              {t.disclaimer.body.map((p, idx) => (
+                <p key={idx}>{p}</p>
+              ))}
+            </div>
+            <div className="flex items-center justify-between pt-2 border-t border-border">
+              <button
+                onClick={() =>
+                  setBootstrap((prev) => ({
+                    ...prev,
+                    settings: {
+                      ...prev.settings,
+                      language: prev.settings.language === "zh" ? "en" : "zh",
+                    },
+                  }))
+                }
+                className="text-xs text-muted hover:text-fg underline cursor-pointer"
+              >
+                {settings.language === "zh" ? "Switch to English" : "切换为简体中文"}
+              </button>
+              <button
+                onClick={() => handleSaveSettings({ ...settings, disclaimerAccepted: true })}
+                className="px-4 py-2 rounded-lg bg-primary text-primary-fg text-xs font-semibold hover:opacity-90 cursor-pointer"
+              >
+                {t.disclaimer.accept}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div className="fixed top-14 right-4 z-50 px-4 py-2.5 rounded-lg bg-card border border-primary text-xs font-medium shadow-lg max-w-sm">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,124 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AppBootstrapInfo,
+  AppSettings,
+  DownloadTaskRecord,
+  EngineStatusReport,
+  EnqueueTaskRequest,
+  GuestPreviewResult,
+  SubscriptionRecord,
+  TgDialogItem,
+  TgMediaMessage,
+  TgUserInfo,
+  WebInspectResult,
+  XCreatorHistory,
+  XFetchResult,
+  XMediaItem,
+} from "../types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Routes remote X/Web thumbnail URLs through the Rust mvproxy:// custom protocol so in-app SOCKS5/HTTP proxies always apply. */
+export function proxyThumbUrl(rawUrl: string): string {
+  if (!rawUrl) return "";
+  if (rawUrl.startsWith("data:")) return rawUrl;
+  if (!isTauriRuntime()) return rawUrl;
+  return `mvproxy://localhost/thumb?url=${encodeURIComponent(rawUrl)}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "—";
+  const units = ["B", "KB", "MB", "GB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (!bps || bps <= 0) return "0 B/s";
+  return `${formatBytes(bps)}/s`;
+}
+
+export const api = {
+  getBootstrapInfo: () => invoke<AppBootstrapInfo>("get_bootstrap_info"),
+  saveSettings: (settings: AppSettings) => invoke<void>("save_settings", { settings }),
+  saveXCookiesText: (content: string) => invoke<void>("save_x_cookies_text", { content }),
+  saveXTokens: (authToken: string, ct0: string) => invoke<void>("save_x_tokens", { authToken, ct0 }),
+  saveTgApiCredentials: (apiId: number, apiHash: string) =>
+    invoke<void>("save_tg_api_credentials", { apiId, apiHash }),
+
+  getEngineStatus: () => invoke<EngineStatusReport>("get_engine_status"),
+  installEngine: (engineName: string) => invoke<string>("install_engine", { engineName }),
+  testProxy: (proxyUrl: string) => invoke<number>("test_proxy", { proxyUrl }),
+
+  fetchXMedia: (req: {
+    input: string;
+    dateStart?: string;
+    dateEnd?: string;
+    includeRetweets: boolean;
+    deepSearchMode: boolean;
+    maxItems: number;
+  }) => invoke<XFetchResult>("fetch_x_media", { req }),
+  listXCreators: () => invoke<XCreatorHistory[]>("list_x_creators"),
+  listXMediaCache: (handle?: string) => invoke<XMediaItem[]>("list_x_media_cache", { handle }),
+  removeXCreator: (handle: string) => invoke<void>("remove_x_creator", { handle }),
+  clearAllXCreators: () => invoke<void>("clear_all_x_creators"),
+  clearXMediaCache: (handle?: string) => invoke<void>("clear_x_media_cache", { handle }),
+
+  inspectWebUrl: (req: {
+    url: string;
+    useCookies: boolean;
+    referer?: string;
+    userAgent?: string;
+    customHeaders?: Record<string, string>;
+  }) => invoke<WebInspectResult>("inspect_web_url", { req }),
+
+  tgAuthStatus: () => invoke<TgUserInfo>("tg_auth_status"),
+  tgStartQrLogin: () => invoke<unknown>("tg_start_qr_login"),
+  tgStartPhoneLogin: (phone: string) => invoke<unknown>("tg_start_phone_login", { phone }),
+  tgVerifyCode: (code: string) =>
+    invoke<{ need_password: boolean; user?: TgUserInfo }>("tg_verify_code", { code }),
+  tgVerifyPassword: (password: string) => invoke<TgUserInfo>("tg_verify_password", { password }),
+  tgLogout: () => invoke<unknown>("tg_logout"),
+  tgListDialogs: (limit = 100) => invoke<TgDialogItem[]>("tg_list_dialogs", { limit }),
+  tgListMessages: (req: {
+    peerType: string;
+    chatId: number;
+    accessHash: number;
+    offsetId: number;
+    limit: number;
+    mediaFilter: string;
+    query: string;
+  }) => invoke<{ items: TgMediaMessage[]; next_offset: number }>("tg_list_messages", { req }),
+  tgResolveLinks: (links: string[], expandAlbums: boolean) =>
+    invoke<TgMediaMessage[]>("tg_resolve_links", { links, expandAlbums }),
+  tgGuestPreview: (url: string) => invoke<GuestPreviewResult>("tg_guest_preview", { url }),
+
+  enqueueDownloads: (requests: EnqueueTaskRequest[]) =>
+    invoke<DownloadTaskRecord[]>("enqueue_downloads", { requests }),
+  listDownloadTasks: () => invoke<DownloadTaskRecord[]>("list_download_tasks"),
+  pauseDownloadTask: (taskId: string) => invoke<void>("pause_download_task", { taskId }),
+  stopLivestreamTask: (taskId: string) => invoke<void>("stop_livestream_task", { taskId }),
+  cancelDownloadTask: (taskId: string) => invoke<void>("cancel_download_task", { taskId }),
+  resumeDownloadTask: (taskId: string) => invoke<void>("resume_download_task", { taskId }),
+  deleteDownloadTask: (taskId: string) => invoke<void>("delete_download_task", { taskId }),
+  clearCompletedTasks: () => invoke<void>("clear_completed_tasks"),
+
+  listSubscriptions: () => invoke<SubscriptionRecord[]>("list_subscriptions"),
+  addSubscription: (platform: string, sourceKey: string, displayName: string, extraJson?: string) =>
+    invoke<SubscriptionRecord>("add_subscription", { platform, sourceKey, displayName, extraJson }),
+  deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
+  syncSubscription: (id: string) => invoke<number>("sync_subscription", { id }),
+
+  exportSanitizedLogs: () => invoke<string>("export_sanitized_logs"),
+
+  listenEvent: <T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> =>
+    listen<T>(event, (e) => handler(e.payload)),
+};

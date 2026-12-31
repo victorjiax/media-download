@@ -1,0 +1,96 @@
+name: Release Windows Builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Build Go Telegram Sidecar (Windows x64)
+        working-directory: sidecars/tg-engine
+        run: |
+          go test -v ./...
+          go build -ldflags="-s -w" -o ../../src-tauri/binaries/tg-engine-x86_64-pc-windows-msvc.exe .
+
+      - name: Build Tauri 2 Windows NSIS Installer
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Package Portable Light & Full Offline Bundles
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path release_dist | Out-Null
+
+          # 1. Copy NSIS Setup EXE
+          Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName "release_dist/MediaVault_${version}_x64-setup.exe"
+          }
+
+          # 2. Build Portable Light ZIP (uses Engine Manager on first launch)
+          $lightDir = "release_dist/MediaVault_${version}_x64_portable_light"
+          New-Item -ItemType Directory -Force -Path $lightDir | Out-Null
+          Copy-Item "src-tauri/target/release/mediavault.exe" "$lightDir/MediaVault.exe"
+          Copy-Item "src-tauri/binaries/tg-engine-x86_64-pc-windows-msvc.exe" "$lightDir/tg-engine.exe"
+          Copy-Item "LICENSE", "DISCLAIMER.md", "THIRD_PARTY_LICENSES.md" $lightDir
+          Set-Content -Path "$lightDir/portable.flag" -Value "portable=true"
+          Compress-Archive -Path "$lightDir/*" -DestinationPath "release_dist/MediaVault_${version}_x64_portable_light.zip" -Force
+
+          # 3. Build Full Offline Portable ZIP (includes official unmodified yt-dlp, gallery-dl, ffmpeg)
+          $fullDir = "release_dist/MediaVault_${version}_x64_portable_full_offline"
+          Copy-Item -Recurse $lightDir $fullDir
+          $engDir = "$fullDir/data/engines"
+          New-Item -ItemType Directory -Force -Path $engDir | Out-Null
+
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$engDir/yt-dlp.exe"
+          Invoke-WebRequest -Uri "https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.exe" -OutFile "$engDir/gallery-dl.exe"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
+          $ffBin = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          Copy-Item $ffBin.FullName "$engDir/ffmpeg.exe"
+
+          Compress-Archive -Path "$fullDir/*" -DestinationPath "release_dist/MediaVault_${version}_x64_portable_full_offline.zip" -Force
+
+          # 4. Generate SHA256SUMS.txt for transparent verification
+          $files = Get-ChildItem "release_dist" -File | Where-Object { $_.Extension -in ".exe", ".zip" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path "release_dist/SHA256SUMS.txt" -Value $lines
+
+      - name: Upload GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            release_dist/*.exe
+            release_dist/*.zip
+            release_dist/SHA256SUMS.txt
+          generate_release_notes: true

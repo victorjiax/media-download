@@ -1,0 +1,92 @@
+use arboard::Clipboard;
+use regex::Regex;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedUrlEvent {
+    pub url: String,
+    pub platform: String, // "X" | "TG" | "WEB"
+}
+
+/// Classifies a clipboard string into a supported MediaVault platform URL, if any.
+pub fn classify_supported_url(text: &str) -> Option<DetectedUrlEvent> {
+    let trimmed = text.trim();
+    if trimmed.len() > 2048 || trimmed.contains('\n') || trimmed.contains(' ') {
+        return None;
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+
+    let lower = trimmed.to_lowercase();
+    if lower.contains("://x.com/") || lower.contains("://twitter.com/") || lower.contains("://mobile.twitter.com/") {
+        return Some(DetectedUrlEvent {
+            url: trimmed.to_string(),
+            platform: "X".to_string(),
+        });
+    }
+    if lower.contains("://t.me/") || lower.contains("://telegram.me/") {
+        return Some(DetectedUrlEvent {
+            url: trimmed.to_string(),
+            platform: "TG".to_string(),
+        });
+    }
+
+    let web_re = Regex::new(
+        r"(?i)(youtube\.com/watch|youtu\.be/|youtube\.com/playlist|bilibili\.com/video|b23\.tv/|tiktok\.com/|instagram\.com/(p|reel)/|twitch\.tv/|vimeo\.com/|reddit\.com/|xiaohongshu\.com/|\.m3u8(\?|$)|\.mpd(\?|$))"
+    ).ok()?;
+    if web_re.is_match(trimmed) {
+        return Some(DetectedUrlEvent {
+            url: trimmed.to_string(),
+            platform: "WEB".to_string(),
+        });
+    }
+
+    None
+}
+
+/// Spawns a lightweight background watcher polling the system clipboard every 900ms when enabled.
+pub fn spawn_clipboard_watcher(app: AppHandle, enabled: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut last_seen = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(900));
+            if !enabled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Ok(mut cb) = Clipboard::new() else {
+                continue;
+            };
+            let Ok(text) = cb.get_text() else {
+                continue;
+            };
+            let trimmed = text.trim().to_string();
+            if trimmed.is_empty() || trimmed == last_seen {
+                continue;
+            }
+            last_seen = trimmed.clone();
+            if let Some(ev) = classify_supported_url(&trimmed) {
+                let _ = app.emit("clipboard:url_detected", ev);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_urls() {
+        assert_eq!(classify_supported_url("https://x.com/NASA/status/123").unwrap().platform, "X");
+        assert_eq!(classify_supported_url("https://t.me/c/1984220194/512").unwrap().platform, "TG");
+        assert_eq!(classify_supported_url("https://cdn.example.com/live/index.m3u8?token=1").unwrap().platform, "WEB");
+        assert_eq!(classify_supported_url("https://www.youtube.com/watch?v=abc").unwrap().platform, "WEB");
+        assert!(classify_supported_url("just some plain text").is_none());
+    }
+}

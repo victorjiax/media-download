@@ -1,0 +1,642 @@
+use crate::config::{AppPaths, AppSettings};
+use crate::db::{Database, DownloadTaskRecord};
+use crate::engines::resolve_engine_path;
+use crate::proxy_media::build_http_client;
+use crate::tg_adapter::TgSidecar;
+use crate::utils::{dedup_path, render_output_path, sanitize_segment, NamingVars};
+use crate::x_adapter::apply_cookie_args;
+use chrono::Utc;
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{oneshot, Mutex, Semaphore};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueTaskRequest {
+    pub platform: String, // "X" | "TG" | "WEB"
+    pub engine: String,
+    pub title: String,
+    pub author: String,
+    pub source_url: String,
+    pub archive_key: Option<String>,
+    pub media_id: String,
+    pub ext: String,
+    pub is_livestream: bool,
+    pub payload: Value, // Engine-specific options (format_id, audio_mode, tg peer info, metadata, headers)
+}
+
+pub struct TaskHandle {
+    pub cancel_tx: Option<oneshot::Sender<bool>>, // true = graceful stop (finalize MP4), false = hard cancel/pause
+}
+
+pub struct DownloadScheduler {
+    active_handles: Arc<Mutex<HashMap<String, TaskHandle>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl DownloadScheduler {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            active_handles: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+
+    /// Creates a new task record in SQLite (skipping if already archived when requested) and launches it.
+    pub async fn enqueue(
+        &self,
+        app: AppHandle,
+        db: Arc<Database>,
+        paths: Arc<AppPaths>,
+        settings: AppSettings,
+        tg: Arc<TgSidecar>,
+        req: EnqueueTaskRequest,
+    ) -> Result<Option<DownloadTaskRecord>, String> {
+        if settings.skip_archived {
+            if let Some(ref key) = req.archive_key {
+                if db.is_archived(key)? {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let date_str = now.format("%Y%m%d").to_string();
+        let yyyy_mm = now.format("%Y-%m").to_string();
+
+        let base_dir = PathBuf::from(&settings.download_dir);
+        let raw_path = render_output_path(
+            &base_dir,
+            &settings.naming_template,
+            &NamingVars {
+                platform: &req.platform,
+                author: if req.author.is_empty() { "General" } else { &req.author },
+                date: &date_str,
+                yyyy_mm: &yyyy_mm,
+                id: if req.media_id.is_empty() { "item" } else { &req.media_id },
+                index: "01",
+                title: &req.title,
+                ext: &req.ext,
+            },
+        );
+        let out_path = dedup_path(raw_path);
+
+        let task = DownloadTaskRecord {
+            id: Uuid::new_v4().to_string(),
+            platform: req.platform,
+            engine: req.engine,
+            title: req.title,
+            source_url: req.source_url,
+            output_path: out_path.to_string_lossy().to_string(),
+            status: "queued".to_string(),
+            progress: 0.0,
+            speed_bps: 0,
+            size_bytes: 0,
+            downloaded_bytes: 0,
+            error_msg: String::new(),
+            is_livestream: req.is_livestream,
+            payload_json: json!({
+                "archiveKey": req.archive_key,
+                "author": req.author,
+                "mediaId": req.media_id,
+                "options": req.payload
+            })
+            .to_string(),
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+
+        db.upsert_task(&task)?;
+        let _ = app.emit("queue:updated", &task);
+
+        self.spawn_worker(app, db, paths, settings, tg, task.clone()).await;
+        Ok(Some(task))
+    }
+
+    pub async fn resume_task(
+        &self,
+        app: AppHandle,
+        db: Arc<Database>,
+        paths: Arc<AppPaths>,
+        settings: AppSettings,
+        tg: Arc<TgSidecar>,
+        task_id: &str,
+    ) -> Result<(), String> {
+        let Some(mut task) = db.get_task(task_id)? else {
+            return Err("Task not found".to_string());
+        };
+        if task.status == "running" || task.status == "done" {
+            return Ok(());
+        }
+        task.status = "queued".to_string();
+        task.error_msg.clear();
+        task.updated_at = Utc::now().to_rfc3339();
+        db.upsert_task(&task)?;
+        let _ = app.emit("queue:updated", &task);
+        self.spawn_worker(app, db, paths, settings, tg, task).await;
+        Ok(())
+    }
+
+    pub async fn stop_task(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        paths: &AppPaths,
+        tg: &TgSidecar,
+        task_id: &str,
+        graceful_finalize: bool,
+        new_status: &str,
+    ) -> Result<(), String> {
+        if let Some(mut handle) = self.active_handles.lock().await.remove(task_id) {
+            if let Some(tx) = handle.cancel_tx.take() {
+                let _ = tx.send(graceful_finalize);
+            }
+        }
+        // Also cancel inside Go TG sidecar if it's a Telegram task
+        let _ = tg
+            .call(app, &paths.engines_dir, "cancel_download", json!({ "task_id": task_id }))
+            .await;
+
+        if let Some(mut task) = db.get_task(task_id)? {
+            task.status = new_status.to_string();
+            task.speed_bps = 0;
+            task.updated_at = Utc::now().to_rfc3339();
+            let _ = db.upsert_task(&task);
+            let _ = app.emit("queue:updated", &task);
+        }
+        Ok(())
+    }
+
+    async fn spawn_worker(
+        &self,
+        app: AppHandle,
+        db: Arc<Database>,
+        paths: Arc<AppPaths>,
+        settings: AppSettings,
+        tg: Arc<TgSidecar>,
+        mut task: DownloadTaskRecord,
+    ) {
+        let sem = Arc::clone(&self.semaphore);
+        let handles = Arc::clone(&self.active_handles);
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<bool>();
+        handles.lock().await.insert(
+            task.id.clone(),
+            TaskHandle {
+                cancel_tx: Some(cancel_tx),
+            },
+        );
+
+        tokio::spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+
+            // Check if canceled while queued
+            if cancel_rx.try_recv().is_ok() {
+                handles.lock().await.remove(&task.id);
+                return;
+            }
+
+            task.status = "running".to_string();
+            task.updated_at = Utc::now().to_rfc3339();
+            let _ = db.upsert_task(&task);
+            let _ = app.emit("queue:updated", &task);
+
+            let payload: Value = serde_json::from_str(&task.payload_json).unwrap_or(Value::Null);
+            let opts = payload.get("options").cloned().unwrap_or(Value::Null);
+
+            let result = match task.platform.as_str() {
+                "TG" if opts.get("peerType").is_some() => {
+                    run_tg_mtproto_download(&app, &paths, &settings, &tg, &task, &opts).await
+                }
+                "X" if task.source_url.starts_with("http")
+                    && opts.get("directMedia").and_then(|v| v.as_bool()).unwrap_or(false) =>
+                {
+                    run_direct_http_download(&app, &db, &settings, &mut task, &opts, &mut cancel_rx).await
+                }
+                _ => {
+                    run_ytdlp_download(&app, &db, &paths, &settings, &mut task, &opts, &mut cancel_rx).await
+                }
+            };
+
+            handles.lock().await.remove(&task.id);
+
+            match result {
+                Ok(final_path) => {
+                    task.output_path = final_path.clone();
+                    task.status = "done".to_string();
+                    task.progress = 100.0;
+                    task.speed_bps = 0;
+                    task.error_msg.clear();
+                    task.updated_at = Utc::now().to_rfc3339();
+                    let _ = db.upsert_task(&task);
+
+                    // Write optional .txt / .json sidecar metadata
+                    if settings.export_metadata {
+                        write_metadata_sidecar(&final_path, &task, &opts);
+                    }
+
+                    // Record in local deduplication archive
+                    if let Some(akey) = payload.get("archiveKey").and_then(|v| v.as_str()) {
+                        let author = payload.get("author").and_then(|v| v.as_str()).unwrap_or("");
+                        let mid = payload.get("mediaId").and_then(|v| v.as_str()).unwrap_or(&task.id);
+                        let _ = db.mark_archived(akey, &task.platform, author, mid, &final_path);
+                    }
+
+                    let _ = app.emit("queue:updated", &task);
+                }
+                Err(err_msg) => {
+                    // Preserve paused/canceled state if triggered by user
+                    if let Ok(Some(cur)) = db.get_task(&task.id) {
+                        if cur.status == "paused" || cur.status == "canceled" {
+                            return;
+                        }
+                    }
+                    task.status = "error".to_string();
+                    task.speed_bps = 0;
+                    task.error_msg = err_msg;
+                    task.updated_at = Utc::now().to_rfc3339();
+                    let _ = db.upsert_task(&task);
+                    let _ = app.emit("queue:updated", &task);
+                }
+            }
+        });
+    }
+}
+
+async fn run_tg_mtproto_download(
+    app: &AppHandle,
+    paths: &AppPaths,
+    settings: &AppSettings,
+    tg: &TgSidecar,
+    task: &DownloadTaskRecord,
+    opts: &Value,
+) -> Result<String, String> {
+    let params = json!({
+        "task_id": task.id,
+        "peer_type": opts.get("peerType").and_then(|v| v.as_str()).unwrap_or("channel"),
+        "chat_id": opts.get("chatId").and_then(|v| v.as_i64()).unwrap_or(0),
+        "access_hash": opts.get("accessHash").and_then(|v| v.as_i64()).unwrap_or(0),
+        "message_id": opts.get("messageId").and_then(|v| v.as_i64()).unwrap_or(0),
+        "output_path": task.output_path,
+        "workers": settings.tg_workers,
+    });
+    tg.call(app, &paths.engines_dir, "download_media", params).await?;
+    Ok(task.output_path.clone())
+}
+
+/// Direct proxy-aware HTTP streaming download with `.part` resume (for X original images/MP4 direct URLs).
+async fn run_direct_http_download(
+    app: &AppHandle,
+    db: &Database,
+    settings: &AppSettings,
+    task: &mut DownloadTaskRecord,
+    opts: &Value,
+    cancel_rx: &mut oneshot::Receiver<bool>,
+) -> Result<String, String> {
+    let out_path = PathBuf::from(&task.output_path);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {}", e))?;
+    }
+
+    let part_path = PathBuf::from(format!("{}.part", task.output_path));
+    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+
+    let client = build_http_client(&settings.proxy_url)?;
+    let mut req = client.get(&task.source_url);
+    if existing_len > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
+    }
+    let resp = req.send().await.map_err(|e| format!("HTTP download failed: {}", e))?;
+    if !resp.status().is_success() && resp.status().as_u16() != 206 {
+        return Err(format!("HTTP status {}", resp.status()));
+    }
+
+    let total = resp
+        .content_length()
+        .map(|l| l + if resp.status().as_u16() == 206 { existing_len } else { 0 })
+        .unwrap_or(0);
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(resp.status().as_u16() == 206)
+        .write(true)
+        .truncate(resp.status().as_u16() != 206)
+        .open(&part_path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut downloaded = if resp.status().as_u16() == 206 { existing_len } else { 0 };
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = tokio::time::Instant::now();
+    let mut last_bytes = downloaded;
+
+    loop {
+        tokio::select! {
+            _ = &mut *cancel_rx => {
+                let _ = file.flush().await;
+                return Err("Paused or canceled by user".to_string());
+            }
+            chunk = stream.next() => {
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                        downloaded += bytes.len() as u64;
+                        let elapsed = last_emit.elapsed().as_secs_f64();
+                        if elapsed >= 0.35 {
+                            let speed = ((downloaded - last_bytes) as f64 / elapsed) as i64;
+                            last_bytes = downloaded;
+                            last_emit = tokio::time::Instant::now();
+                            task.size_bytes = total as i64;
+                            task.downloaded_bytes = downloaded as i64;
+                            task.speed_bps = speed;
+                            task.progress = if total > 0 { (downloaded as f64 / total as f64) * 100.0 } else { 0.0 };
+                            let _ = db.upsert_task(task);
+                            let _ = app.emit("queue:updated", &task);
+                        }
+                    }
+                    Some(Err(e)) => return Err(format!("Stream read error: {}", e)),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&part_path, &out_path).map_err(|e| format!("Finalize file failed: {}", e))?;
+
+    // Optional X GIF MP4 -> True .gif conversion via FFmpeg
+    let is_gif = opts.get("isGif").and_then(|v| v.as_bool()).unwrap_or(false);
+    if is_gif && settings.gif_to_real_gif {
+        if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, Path::new("")) {
+            let gif_path = out_path.with_extension("gif");
+            let mut ff_cmd = Command::new(ff);
+            ff_cmd.args([
+                "-y",
+                "-i",
+                &out_path.to_string_lossy(),
+                "-vf",
+                "fps=15,scale=iw:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                &gif_path.to_string_lossy(),
+            ]);
+            #[cfg(windows)]
+            ff_cmd.creation_flags(0x08000000);
+            if let Ok(st) = ff_cmd.status().await {
+                if st.success() {
+                    let _ = fs::remove_file(&out_path);
+                    return Ok(gif_path.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(out_path.to_string_lossy().to_string())
+}
+
+/// Runs `yt-dlp` (+ FFmpeg) for Universal Web Streaming, audio extraction, simultaneous video+audio,
+/// and livestream recording with graceful stop finalization.
+async fn run_ytdlp_download(
+    app: &AppHandle,
+    db: &Database,
+    paths: &AppPaths,
+    settings: &AppSettings,
+    task: &mut DownloadTaskRecord,
+    opts: &Value,
+    cancel_rx: &mut oneshot::Receiver<bool>,
+) -> Result<String, String> {
+    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, &paths.engines_dir)
+        .ok_or_else(|| "yt-dlp is not installed. Please install it in Settings -> Engine Manager.".to_string())?;
+
+    let out_path = PathBuf::from(&task.output_path);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let mode = opts.get("mode").and_then(|v| v.as_str()).unwrap_or("merge"); // "merge" | "audio" | "both"
+    let video_format = opts.get("videoFormat").and_then(|v| v.as_str()).unwrap_or("");
+    let audio_format = opts.get("audioFormat").and_then(|v| v.as_str()).unwrap_or("");
+    let audio_codec = opts.get("audioCodec").and_then(|v| v.as_str()).unwrap_or("m4a");
+    let embed_meta = opts.get("embedMetadata").and_then(|v| v.as_bool()).unwrap_or(true);
+    let download_subs = opts.get("downloadSubs").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cmd = Command::new(&ytdlp);
+    cmd.arg("--newline")
+        .arg("--continue")
+        .arg("--no-part")
+        .arg("--progress-template")
+        .arg("MVPROG:%(progress._percent_str)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s");
+
+    if !settings.proxy_url.trim().is_empty() {
+        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    }
+    if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, &paths.engines_dir) {
+        if let Some(ff_dir) = ff.parent() {
+            cmd.arg("--ffmpeg-location").arg(ff_dir);
+        }
+    }
+    if opts.get("useCookies").and_then(|v| v.as_bool()).unwrap_or(true) {
+        apply_cookie_args(&mut cmd, settings, &paths.runtime_cookie_path);
+    }
+
+    // Custom Referer / UA / Headers for anti-403 .m3u8 streams
+    if let Some(referer) = opts.get("referer").and_then(|v| v.as_str()) {
+        if !referer.trim().is_empty() {
+            cmd.arg("--referer").arg(referer.trim());
+        }
+    }
+    if let Some(ua) = opts.get("userAgent").and_then(|v| v.as_str()) {
+        if !ua.trim().is_empty() {
+            cmd.arg("--user-agent").arg(ua.trim());
+        }
+    }
+    if let Some(headers) = opts.get("customHeaders").and_then(|v| v.as_object()) {
+        for (k, v) in headers {
+            if let Some(vs) = v.as_str() {
+                if !k.trim().is_empty() && !vs.trim().is_empty() {
+                    cmd.arg("--add-header").arg(format!("{}:{}", k.trim(), vs.trim()));
+                }
+            }
+        }
+    }
+
+    match mode {
+        "audio" => {
+            cmd.arg("-x")
+                .arg("--audio-format")
+                .arg(audio_codec)
+                .arg("--audio-quality")
+                .arg("0");
+            if !audio_format.is_empty() {
+                cmd.arg("-f").arg(audio_format);
+            }
+        }
+        _ => {
+            let selector = match (video_format.is_empty(), audio_format.is_empty()) {
+                (false, false) => format!("{}+{}", video_format, audio_format),
+                (false, true) => format!("{}+bestaudio/best", video_format),
+                (true, false) => format!("bestvideo+{}/best", audio_format),
+                (true, true) => "bestvideo+bestaudio/best".to_string(),
+            };
+            cmd.arg("-f").arg(selector).arg("--merge-output-format").arg("mp4");
+        }
+    }
+
+    if embed_meta {
+        cmd.arg("--add-metadata").arg("--embed-thumbnail");
+    }
+    if download_subs {
+        cmd.arg("--write-subs").arg("--sub-langs").arg("zh.*,en.*").arg("--convert-subs").arg("srt");
+    }
+
+    // For livestreams, enable MPEG-TS / recoverable container remuxing on graceful stop
+    if task.is_livestream {
+        cmd.arg("--live-from-start").arg("--hls-use-mpegts");
+    }
+
+    // Output path template (strip extension so yt-dlp appends merged ext cleanly)
+    let stem_path = out_path.with_extension("%(ext)s");
+    cmd.arg("-o").arg(&stem_path).arg(&task.source_url);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let mut child = cmd.spawn().map_err(|e| format!("Spawn yt-dlp failed: {}", e))?;
+    let stdout = child.stdout.take().ok_or("yt-dlp stdout missing")?;
+    let stderr = child.stderr.take().ok_or("yt-dlp stderr missing")?;
+
+    let mut out_lines = BufReader::new(stdout).lines();
+    let stderr_handle = tokio::spawn(async move {
+        let mut r = BufReader::new(stderr).lines();
+        let mut collected = Vec::new();
+        while let Ok(Some(l)) = r.next_line().await {
+            collected.push(l);
+        }
+        collected.join("\n")
+    });
+
+    let prog_re = Regex::new(r"MVPROG:\s*([0-9.]+)%?\|([^|]*)\|([^|]*)\|(.*)").unwrap();
+    let mut graceful_stopped = false;
+
+    loop {
+        tokio::select! {
+            sig = &mut *cancel_rx => {
+                let graceful = sig.unwrap_or(false);
+                if graceful && task.is_livestream {
+                    // Graceful stop for livestreams: ask child to exit cleanly and finalize MP4 container
+                    graceful_stopped = true;
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
+                    }
+                    #[cfg(windows)]
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(b"q\n").await;
+                    }
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), child.wait()).await;
+                    break;
+                } else {
+                    let _ = child.kill().await;
+                    return Err("Paused or canceled by user".to_string());
+                }
+            }
+            line = out_lines.next_line() => {
+                match line {
+                    Ok(Some(l)) => {
+                        if let Some(caps) = prog_re.captures(&l) {
+                            let pct = caps.get(1).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(task.progress);
+                            let spd = caps.get(2).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0) as i64;
+                            let dl = caps.get(3).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0) as i64;
+                            let tot = caps.get(4).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0) as i64;
+                            task.progress = pct.clamp(0.0, 100.0);
+                            task.speed_bps = spd;
+                            if dl > 0 { task.downloaded_bytes = dl; }
+                            if tot > 0 { task.size_bytes = tot; }
+                            let _ = db.upsert_task(task);
+                            let _ = app.emit("queue:updated", &task);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    if !status.success() && !graceful_stopped {
+        return Err(format!(
+            "yt-dlp exited with error: {}",
+            stderr_text.lines().take(5).collect::<Vec<_>>().join(" | ")
+        ));
+    }
+
+    // If mode == "both", also extract standalone audio file alongside video
+    if mode == "both" {
+        if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, &paths.engines_dir) {
+            let final_video = out_path.with_extension("mp4");
+            let audio_out = out_path.with_extension(audio_codec);
+            if final_video.exists() {
+                let mut ff_cmd = Command::new(ff);
+                ff_cmd.args(["-y", "-i", &final_video.to_string_lossy(), "-vn", &audio_out.to_string_lossy()]);
+                #[cfg(windows)]
+                ff_cmd.creation_flags(0x08000000);
+                let _ = ff_cmd.status().await;
+            }
+        }
+    }
+
+    let final_ext = if mode == "audio" { audio_codec } else { "mp4" };
+    let expected = out_path.with_extension(final_ext);
+    if expected.exists() {
+        Ok(expected.to_string_lossy().to_string())
+    } else {
+        Ok(task.output_path.clone())
+    }
+}
+
+fn write_metadata_sidecar(media_path: &str, task: &DownloadTaskRecord, opts: &Value) {
+    let p = PathBuf::from(media_path);
+    let txt_path = p.with_extension("txt");
+    let json_path = p.with_extension("meta.json");
+
+    let caption = opts
+        .get("caption")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&task.title);
+    let txt_body = format!(
+        "Title: {}\nPlatform: {}\nSource: {}\nArchived At: {}\n\n{}\n",
+        sanitize_segment(&task.title, 200),
+        task.platform,
+        task.source_url,
+        Utc::now().to_rfc3339(),
+        caption
+    );
+    let _ = fs::write(txt_path, txt_body);
+
+    let meta_json = json!({
+        "platform": task.platform,
+        "title": task.title,
+        "source_url": task.source_url,
+        "archived_at": Utc::now().to_rfc3339(),
+        "metadata": opts.get("metadata").cloned().unwrap_or(Value::Null),
+    });
+    if let Ok(pretty) = serde_json::to_string_pretty(&meta_json) {
+        let _ = fs::write(json_path, pretty);
+    }
+}

@@ -1,0 +1,199 @@
+use regex::Regex;
+use std::path::{Path, PathBuf};
+
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Sanitizes any filename or folder segment for safe Windows NTFS paths (MAX_PATH safe).
+pub fn sanitize_segment(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    let mut prev_space = false;
+
+    for ch in input.chars() {
+        let forbidden = matches!(
+            ch,
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\x1f'
+        );
+        if forbidden {
+            if !prev_space {
+                out.push('_');
+                prev_space = true;
+            }
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+
+    let cleaned = out.trim_matches(|c| c == ' ' || c == '.' || c == '_').to_string();
+    if cleaned.is_empty() {
+        return "untitled".to_string();
+    }
+
+    let upper = cleaned.to_ascii_uppercase();
+    if WINDOWS_RESERVED.contains(&upper.as_str()) {
+        return format!("_{}", cleaned);
+    }
+    cleaned
+}
+
+pub struct NamingVars<'a> {
+    pub platform: &'a str,
+    pub author: &'a str,
+    pub date: &'a str,    // YYYYMMDD
+    pub yyyy_mm: &'a str, // YYYY-MM
+    pub id: &'a str,
+    pub index: &'a str,
+    pub title: &'a str,
+    pub ext: &'a str,
+}
+
+/// Renders a user naming template into a safe relative PathBuf under `base_dir`.
+pub fn render_output_path(base_dir: &Path, template: &str, v: &NamingVars<'_>) -> PathBuf {
+    let author = sanitize_segment(v.author, 48);
+    let title = sanitize_segment(v.title, 72);
+    let ext = v.ext.trim_start_matches('.').to_ascii_lowercase();
+    let safe_ext = if ext.is_empty() { "mp4".to_string() } else { ext };
+
+    let rendered = template
+        .replace("{platform}", &sanitize_segment(v.platform, 24))
+        .replace("{author}", &author)
+        .replace("{YYYY-MM}", &sanitize_segment(v.yyyy_mm, 16))
+        .replace("{date}", &sanitize_segment(v.date, 16))
+        .replace("{id}", &sanitize_segment(v.id, 32))
+        .replace("{index}", &sanitize_segment(v.index, 8))
+        .replace("{title}", &title)
+        .replace("{ext}", &safe_ext);
+
+    let mut path = base_dir.to_path_buf();
+    let parts: Vec<&str> = rendered
+        .split(|c| c == '/' || c == '\\')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+
+    for (i, seg) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            // Preserve final extension while sanitizing stem
+            if let Some((stem, e)) = seg.rsplit_once('.') {
+                path.push(format!("{}.{}", sanitize_segment(stem, 110), sanitize_segment(e, 12)));
+            } else {
+                path.push(sanitize_segment(seg, 110));
+            }
+        } else {
+            path.push(sanitize_segment(seg, 64));
+        }
+    }
+    path
+}
+
+/// Resolves filename collisions by appending `(1)`, `(2)`, etc.
+pub fn dedup_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    for n in 1..=9999 {
+        let candidate = if ext.is_empty() {
+            parent.join(format!("{} ({})", stem, n))
+        } else {
+            parent.join(format!("{} ({}).{}", stem, n, ext))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+/// Redacts sensitive tokens, cookies, API hashes, proxy passwords, and phone numbers
+/// before exporting diagnostic logs for GitHub Issues.
+pub fn scrub_sensitive_logs(raw: &str) -> String {
+    let patterns = [
+        (r"(?i)(auth_token|ct0|api_hash|password|session|cookie)([=:\s]+)([^\s;,]+)", "$1$2[REDACTED]"),
+        (r"(?i)(https?|socks5h?)://([^:@\s]+):([^@\s]+)@", "$1://$2:[REDACTED]@"),
+        (r"\+\d{7,15}", "+[REDACTED_PHONE]"),
+    ];
+    let mut out = raw.to_string();
+    for (pat, repl) in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            out = re.replace_all(&out, repl).to_string();
+        }
+    }
+    out
+}
+
+/// Builds a Netscape cookies.txt snippet from user-pasted X `auth_token` and `ct0`.
+pub fn build_x_netscape_cookies(auth_token: &str, ct0: &str) -> String {
+    let exp = 2147483647u64;
+    format!(
+        "# Netscape HTTP Cookie File\n\
+         .x.com\tTRUE\t/\tTRUE\t{exp}\tauth_token\t{auth}\n\
+         .x.com\tTRUE\t/\tTRUE\t{exp}\tct0\t{ct0}\n\
+         .twitter.com\tTRUE\t/\tTRUE\t{exp}\tauth_token\t{auth}\n\
+         .twitter.com\tTRUE\t/\tTRUE\t{exp}\tct0\t{ct0}\n",
+        exp = exp,
+        auth = auth_token.trim(),
+        ct0 = ct0.trim(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_windows_filename() {
+        assert_eq!(sanitize_segment("hello:world/test*file?.mp4", 60), "hello_world_test_file_.mp4");
+        assert_eq!(sanitize_segment("CON", 60), "_CON");
+        assert_eq!(sanitize_segment("   ...   ", 60), "untitled");
+    }
+
+    #[test]
+    fn test_render_output_path() {
+        let base = PathBuf::from("/tmp/MediaVault");
+        let p = render_output_path(
+            &base,
+            "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}",
+            &NamingVars {
+                platform: "X",
+                author: "@NASA:Official",
+                date: "20261218",
+                yyyy_mm: "2026-12",
+                id: "1991021",
+                index: "01",
+                title: "Launch",
+                ext: "mp4",
+            },
+        );
+        assert!(p.to_string_lossy().contains("20261218_1991021_01.mp4"));
+        assert!(!p.to_string_lossy().contains(':'));
+    }
+
+    #[test]
+    fn test_scrub_sensitive_logs() {
+        let input = "auth_token=abc12345 ct0=xyz987 proxy=socks5://alice:secret@127.0.0.1:7890 phone=+8613800138000";
+        let scrubbed = scrub_sensitive_logs(input);
+        assert!(!scrubbed.contains("abc12345"));
+        assert!(!scrubbed.contains("xyz987"));
+        assert!(!scrubbed.contains("secret"));
+        assert!(!scrubbed.contains("13800138000"));
+        assert!(scrubbed.contains("[REDACTED]"));
+    }
+}

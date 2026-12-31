@@ -1,0 +1,275 @@
+use crate::config::AppSettings;
+use crate::engines::resolve_engine_path;
+use crate::x_adapter::{apply_cookie_args, diagnose_cookie_stderr};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebStreamFormat {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub fps: Option<f64>,
+    pub vcodec: String,
+    pub acodec: String,
+    pub abr: Option<f64>,
+    pub filesize: i64,
+    pub kind: String, // "video_only" | "audio_only" | "muxed"
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPlaylistEntry {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub duration_sec: i64,
+    pub thumbnail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebInspectResult {
+    pub is_playlist: bool,
+    pub is_live: bool,
+    pub site: String,
+    pub id: String,
+    pub title: String,
+    pub uploader: String,
+    pub upload_date: String,
+    pub duration_sec: i64,
+    pub thumbnail: String,
+    pub description: String,
+    pub webpage_url: String,
+    pub video_formats: Vec<WebStreamFormat>,
+    pub audio_formats: Vec<WebStreamFormat>,
+    pub subtitles: Vec<String>,
+    pub playlist_entries: Vec<WebPlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebInspectRequest {
+    pub url: String,
+    pub use_cookies: bool,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub custom_headers: Option<HashMap<String, String>>,
+}
+
+/// Inspects any web media URL, playlist/multi-P collection, or direct `.m3u8` / `.mpd` stream via `yt-dlp`.
+/// Note: DRM-encrypted streams are explicitly rejected and unsupported.
+pub async fn inspect_web_stream(
+    req: &WebInspectRequest,
+    settings: &AppSettings,
+    engines_dir: &Path,
+    runtime_cookie_path: &Path,
+) -> Result<WebInspectResult, String> {
+    let url = req.url.trim();
+    if url.is_empty() {
+        return Err("Please enter a valid video or stream URL".to_string());
+    }
+
+    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, engines_dir)
+        .ok_or_else(|| "yt-dlp is not installed yet. Open Settings -> Engine Manager to install it with one click.".to_string())?;
+
+    let mut cmd = Command::new(&ytdlp);
+    cmd.arg("-J")
+        .arg("--flat-playlist")
+        .arg("--no-warnings")
+        .arg("--skip-download");
+
+    if !settings.proxy_url.trim().is_empty() {
+        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    }
+    if req.use_cookies {
+        apply_cookie_args(&mut cmd, settings, runtime_cookie_path);
+    }
+    if let Some(ref r) = req.referer {
+        if !r.trim().is_empty() {
+            cmd.arg("--referer").arg(r.trim());
+        }
+    }
+    if let Some(ref ua) = req.user_agent {
+        if !ua.trim().is_empty() {
+            cmd.arg("--user-agent").arg(ua.trim());
+        }
+    }
+    if let Some(ref headers) = req.custom_headers {
+        for (k, v) in headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                cmd.arg("--add-header").arg(format!("{}:{}", k.trim(), v.trim()));
+            }
+        }
+    }
+
+    cmd.arg(url);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let out = cmd.output().await.map_err(|e| format!("Launch yt-dlp failed: {}", e))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+    if stderr.to_lowercase().contains("drm") {
+        return Err("This stream is DRM-protected. MediaVault does not decrypt or bypass DRM content.".to_string());
+    }
+    if let Some(diag) = diagnose_cookie_stderr(&stderr) {
+        return Err(diag);
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "Stream inspection failed: {}",
+            stderr.lines().take(5).collect::<Vec<_>>().join(" | ")
+        ));
+    }
+
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Failed to parse yt-dlp metadata JSON: {}", e))?;
+
+    let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
+        && val.get("entries").and_then(|v| v.as_array()).map(|a| a.len() > 1).unwrap_or(false);
+
+    let site = val
+        .get("extractor_key")
+        .or_else(|| val.get("extractor"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Web")
+        .to_string();
+
+    let mut playlist_entries = Vec::new();
+    if is_playlist {
+        if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+            for (i, e) in entries.iter().enumerate() {
+                let entry_url = e
+                    .get("url")
+                    .or_else(|| e.get("webpage_url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let final_url = if entry_url.starts_with("http") {
+                    entry_url
+                } else if site.to_lowercase().contains("youtube") && !entry_url.is_empty() {
+                    format!("https://www.youtube.com/watch?v={}", entry_url)
+                } else {
+                    entry_url
+                };
+                playlist_entries.push(WebPlaylistEntry {
+                    index: i + 1,
+                    id: e.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    title: e.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string(),
+                    url: final_url,
+                    duration_sec: e.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+                    thumbnail: e.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+
+    let mut video_formats = Vec::new();
+    let mut audio_formats = Vec::new();
+
+    if let Some(fmts) = val.get("formats").and_then(|v| v.as_array()) {
+        for f in fmts {
+            let fid = f.get("format_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4").to_string();
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+            let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let fps = f.get("fps").and_then(|v| v.as_f64());
+            let abr = f.get("abr").and_then(|v| v.as_f64());
+            let filesize = f
+                .get("filesize")
+                .or_else(|| f.get("filesize_approx"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+
+            if vcodec == "none" && acodec != "none" {
+                let kbps = abr.map(|a| format!("{}kbps", a.round() as i64)).unwrap_or_default();
+                audio_formats.push(WebStreamFormat {
+                    format_id: fid.clone(),
+                    ext: ext.clone(),
+                    resolution: "audio".to_string(),
+                    fps: None,
+                    vcodec,
+                    acodec: acodec.clone(),
+                    abr,
+                    filesize,
+                    kind: "audio_only".to_string(),
+                    label: format!("{} · {} {} ({})", ext.to_uppercase(), acodec, kbps, format_size(filesize)),
+                });
+            } else if vcodec != "none" {
+                let res = if height > 0 { format!("{}p", height) } else { "stream".to_string() };
+                let fps_str = fps.map(|x| format!("{}fps", x.round() as i64)).unwrap_or_default();
+                let kind = if acodec == "none" { "video_only" } else { "muxed" };
+                video_formats.push(WebStreamFormat {
+                    format_id: fid.clone(),
+                    ext: ext.clone(),
+                    resolution: res.clone(),
+                    fps,
+                    vcodec: vcodec.clone(),
+                    acodec,
+                    abr,
+                    filesize,
+                    kind: kind.to_string(),
+                    label: format!("{} {} · {} · {} ({})", res, fps_str, vcodec, ext.to_uppercase(), format_size(filesize)),
+                });
+            }
+        }
+    }
+
+    // Sort highest quality first
+    video_formats.reverse();
+    audio_formats.reverse();
+
+    let mut subtitles = Vec::new();
+    if let Some(subs) = val.get("subtitles").and_then(|v| v.as_object()) {
+        for lang in subs.keys() {
+            subtitles.push(lang.clone());
+        }
+    }
+
+    Ok(WebInspectResult {
+        is_playlist,
+        is_live: val.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false),
+        site,
+        id: val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        title: val.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled Stream").to_string(),
+        uploader: val
+            .get("uploader")
+            .or_else(|| val.get("channel"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        upload_date: val.get("upload_date").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        duration_sec: val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64,
+        thumbnail: val.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        description: val.get("description").and_then(|v| v.as_str()).unwrap_or("").chars().take(600).collect(),
+        webpage_url: val
+            .get("webpage_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(url)
+            .to_string(),
+        video_formats,
+        audio_formats,
+        subtitles,
+        playlist_entries,
+    })
+}
+
+fn format_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "~auto".to_string();
+    }
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
