@@ -108,8 +108,28 @@ impl DownloadScheduler {
         }
 
         let now = Utc::now();
-        let date_str = now.format("%Y%m%d").to_string();
-        let yyyy_mm = now.format("%Y-%m").to_string();
+        let (yyyy_mm, date_str) = req
+            .payload
+            .get("publishDate")
+            .and_then(|v| v.as_str())
+            .and_then(parse_publish_date_parts)
+            .unwrap_or_else(|| (now.format("%Y-%m").to_string(), now.format("%Y%m%d").to_string()));
+        let index_str = req
+            .payload
+            .get("index")
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| v.as_u64().map(|n| format!("{:02}", n)))
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                req.media_id
+                    .rsplit_once('_')
+                    .and_then(|(_, tail)| tail.parse::<u32>().ok())
+                    .map(|n| format!("{:02}", n))
+            })
+            .unwrap_or_else(|| "01".to_string());
 
         let base_dir = PathBuf::from(&settings.download_dir);
         let raw_path = render_output_path(
@@ -121,7 +141,7 @@ impl DownloadScheduler {
                 date: &date_str,
                 yyyy_mm: &yyyy_mm,
                 id: if req.media_id.is_empty() { "item" } else { &req.media_id },
-                index: "01",
+                index: &index_str,
                 title: &req.title,
                 ext: &req.ext,
             },
@@ -776,5 +796,52 @@ fn write_metadata_sidecar(media_path: &str, task: &DownloadTaskRecord, opts: &Va
     });
     if let Ok(pretty) = serde_json::to_string_pretty(&meta_json) {
         let _ = fs::write(json_path, pretty);
+    }
+}
+
+/// Parses a `YYYY-MM-DD` (or `YYYYMMDD`) publish date into `(YYYY-MM, YYYYMMDD)` for archive naming.
+fn parse_publish_date_parts(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 {
+        let d = &trimmed[..10];
+        let b = d.as_bytes();
+        if b[4] == b'-'
+            && b[7] == b'-'
+            && b[0..4].iter().all(|c| c.is_ascii_digit())
+            && b[5..7].iter().all(|c| c.is_ascii_digit())
+            && b[8..10].iter().all(|c| c.is_ascii_digit())
+        {
+            return Some((d[0..7].to_string(), d.replace('-', "")));
+        }
+    }
+    if trimmed.len() == 8 && trimmed.bytes().all(|c| c.is_ascii_digit()) {
+        return Some((
+            format!("{}-{}", &trimmed[0..4], &trimmed[4..6]),
+            trimmed.to_string(),
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_publish_date_parts() {
+        assert_eq!(
+            parse_publish_date_parts("2024-05-18"),
+            Some(("2024-05".to_string(), "20240518".to_string()))
+        );
+        assert_eq!(
+            parse_publish_date_parts("2024-05-18T12:00:00Z"),
+            Some(("2024-05".to_string(), "20240518".to_string()))
+        );
+        assert_eq!(
+            parse_publish_date_parts("20240518"),
+            Some(("2024-05".to_string(), "20240518".to_string()))
+        );
+        assert_eq!(parse_publish_date_parts(""), None);
+        assert_eq!(parse_publish_date_parts("invalid"), None);
     }
 }

@@ -59,6 +59,7 @@ export function XPage({
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(new Set());
   const [failedAvatars, setFailedAvatars] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<XMediaItem | null>(null);
+  const [lightboxFallback, setLightboxFallback] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearList, setConfirmClearList] = useState(false);
   const [showBatch, setShowBatch] = useState(false);
@@ -142,6 +143,7 @@ export function XPage({
 
   // Keyboard navigation in Lightbox (Esc, ArrowLeft, ArrowRight)
   useEffect(() => {
+    setLightboxFallback(false);
     if (!previewItem) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -338,11 +340,13 @@ export function XPage({
               mode: "merge",
               useCookies: true,
               caption: item.title,
+              publishDate: item.date,
             }
           : {
               directMedia: true,
               isGif: item.mediaType === "gif",
               caption: item.title,
+              publishDate: item.date,
             },
       };
     });
@@ -973,14 +977,29 @@ export function XPage({
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                 )}
-                {previewItem.thumbUrl ? (
-                  <img
-                    src={proxyThumbUrl(
-                      previewItem.mediaType === "image" ? previewItem.mediaUrl : previewItem.thumbUrl
-                    )}
-                    alt={previewItem.title}
-                    className="max-h-[52vh] max-w-full object-contain rounded"
-                  />
+                {(previewItem.thumbUrl || previewItem.mediaType === "image") ? (
+                  (() => {
+                    const hdUrl =
+                      previewItem.mediaType === "image"
+                        ? previewItem.mediaUrl
+                            .replace("name=orig", "name=large")
+                            .replace(":orig", ":large")
+                        : previewItem.thumbUrl;
+                    const srcUrl =
+                      lightboxFallback && previewItem.thumbUrl ? previewItem.thumbUrl : hdUrl || previewItem.thumbUrl;
+                    return (
+                      <img
+                        src={proxyThumbUrl(srcUrl)}
+                        alt={previewItem.title}
+                        onError={() => {
+                          if (!lightboxFallback && previewItem.thumbUrl && srcUrl !== previewItem.thumbUrl) {
+                            setLightboxFallback(true);
+                          }
+                        }}
+                        className="max-h-[52vh] max-w-full object-contain rounded"
+                      />
+                    );
+                  })()
                 ) : (
                   <Film className="w-12 h-12 text-muted my-12" />
                 )}

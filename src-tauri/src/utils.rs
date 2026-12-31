@@ -139,6 +139,71 @@ pub fn scrub_sensitive_logs(raw: &str) -> String {
     out
 }
 
+/// Summary of parsed Netscape cookies.txt content, specifically verifying X/Twitter session cookies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XCookieSummary {
+    pub total_cookies: usize,
+    pub x_cookie_count: usize,
+    pub has_x_auth_token: bool,
+    pub has_x_ct0: bool,
+}
+
+/// Parses a Netscape cookies.txt string (including `#HttpOnly_` prefixed rows) and inspects X auth cookies.
+pub fn inspect_netscape_cookies(content: &str) -> XCookieSummary {
+    let mut summary = XCookieSummary::default();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Standard Netscape extensions prefix HttpOnly cookies with `#HttpOnly_`
+        let line = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let domain = parts[0].trim().to_ascii_lowercase();
+        let name = parts[5].trim();
+        let value = parts[6].trim();
+        if domain.is_empty() || name.is_empty() {
+            continue;
+        }
+        summary.total_cookies += 1;
+        let is_x_domain = domain == "x.com"
+            || domain == ".x.com"
+            || domain.ends_with(".x.com")
+            || domain == "twitter.com"
+            || domain == ".twitter.com"
+            || domain.ends_with(".twitter.com");
+        if is_x_domain {
+            summary.x_cookie_count += 1;
+            if name == "auth_token" && !value.is_empty() {
+                summary.has_x_auth_token = true;
+            } else if name == "ct0" && !value.is_empty() {
+                summary.has_x_ct0 = true;
+            }
+        }
+    }
+    summary
+}
+
+/// Ensures exported/imported Netscape cookies have a valid header and normalized LF line endings.
+pub fn normalize_netscape_cookies(content: &str) -> String {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_start_matches('\u{feff}');
+    if trimmed.starts_with("# Netscape HTTP Cookie File") || trimmed.starts_with("# HTTP Cookie File") {
+        trimmed.to_string()
+    } else {
+        format!("# Netscape HTTP Cookie File\n{}", trimmed)
+    }
+}
+
 /// Builds a Netscape cookies.txt snippet from user-pasted X `auth_token` and `ct0`.
 pub fn build_x_netscape_cookies(auth_token: &str, ct0: &str) -> String {
     let exp = 2147483647u64;
@@ -195,5 +260,23 @@ mod tests {
         assert!(!scrubbed.contains("secret"));
         assert!(!scrubbed.contains("13800138000"));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_inspect_netscape_cookies_with_httponly() {
+        let sample = "# Netscape HTTP Cookie File\n\
+#HttpOnly_.x.com\tTRUE\t/\tTRUE\t2147483647\tauth_token\tsecret_tok_123\n\
+.x.com\tTRUE\t/\tTRUE\t2147483647\tct0\tcsrf_456\n\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tfoo\n";
+        let s = inspect_netscape_cookies(sample);
+        assert_eq!(s.total_cookies, 3);
+        assert_eq!(s.x_cookie_count, 2);
+        assert!(s.has_x_auth_token);
+        assert!(s.has_x_ct0);
+
+        let guest_only = "# Netscape HTTP Cookie File\n.x.com\tTRUE\t/\tTRUE\t2147483647\tguest_id\tv1%3A123\n";
+        let s2 = inspect_netscape_cookies(guest_only);
+        assert_eq!(s2.x_cookie_count, 1);
+        assert!(!s2.has_x_auth_token);
     }
 }

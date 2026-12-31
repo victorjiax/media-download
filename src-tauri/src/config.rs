@@ -437,6 +437,11 @@ pub fn load_secret_file(secrets_dir: &Path, name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+pub fn delete_secret_file(secrets_dir: &Path, name: &str) {
+    let path = secrets_dir.join(format!("{}.enc", name));
+    let _ = fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

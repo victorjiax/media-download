@@ -1,11 +1,14 @@
 use crate::config::AppSettings;
 use crate::db::XMediaItem;
 use crate::engines::resolve_engine_path;
+use crate::utils::{inspect_netscape_cookies, normalize_netscape_cookies, XCookieSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use tokio::process::Command;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,33 +64,49 @@ pub fn extract_single_tweet_url(raw: &str) -> Option<String> {
 }
 
 /// Applies cookie arguments to `gallery-dl` or `yt-dlp`.
-/// Handles Windows Chrome/Edge App-Bound Encryption (v20) errors with clear guidance.
+/// Always prefers the saved DPAPI-persisted `cookies.runtime.txt` snapshot when present so
+/// Windows Chrome/Edge SQLite database locks never break fetches after pulling browser cookies.
 pub fn apply_cookie_args(cmd: &mut Command, settings: &AppSettings, runtime_cookie_path: &Path) {
-    if settings.cookie_mode == "browser" && !settings.cookie_browser.is_empty() {
-        cmd.arg("--cookies-from-browser").arg(&settings.cookie_browser);
-    } else if runtime_cookie_path.exists() {
+    if runtime_cookie_path.exists() {
         cmd.arg("--cookies").arg(runtime_cookie_path);
+    } else if settings.cookie_mode == "browser" && !settings.cookie_browser.is_empty() {
+        cmd.arg("--cookies-from-browser").arg(&settings.cookie_browser);
     }
 }
 
-/// Inspects stderr for Chrome/Edge v20 App-Bound Encryption or DB lock failures on Windows.
+/// Inspects stderr for Chrome/Edge v20 App-Bound Encryption, DB locks, 401/403 auth errors, or rate limits.
 pub fn diagnose_cookie_stderr(stderr: &str) -> Option<String> {
     let lower = stderr.to_lowercase();
     if lower.contains("failed to decrypt with dpapi") || lower.contains("app-bound") || lower.contains("v20") {
         return Some(
-            "Windows Chrome/Edge 127+ enabled App-Bound Encryption (v20). Please import cookies.txt (exported via Get cookies.txt LOCALLY) or paste auth_token & ct0 in Settings, or switch browser to Firefox."
+            "Windows 新版 Chrome/Edge 127+ 启用了 App-Bound Encryption (v20) 加密锁，无法直接解密浏览器 Cookie。请改用 Firefox，或在设置中使用「导入 cookies.txt」/「Token 快捷粘贴」。"
                 .to_string(),
         );
     }
-    if lower.contains("could not copy") && lower.contains("cookie") {
+    if (lower.contains("could not copy") || lower.contains("permission denied") || lower.contains("database is locked"))
+        && lower.contains("cookie")
+    {
         return Some(
-            "Browser cookie database is locked while Chrome/Edge is running. Please import cookies.txt or close all browser background processes."
+            "浏览器正在运行导致 Cookie 数据库被锁定。请完全关闭浏览器（含托盘后台进程）后重试，或使用「导入 cookies.txt」/「Token 快捷粘贴」。"
+                .to_string(),
+        );
+    }
+    if lower.contains("authorizationerror")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+        || lower.contains("authentication required")
+        || lower.contains("login required")
+        || lower.contains("must be logged in")
+        || lower.contains("could not authenticate")
+    {
+        return Some(
+            "X 权限验证失败（HTTP 401/403，未登录或 Cookie 已过期）。请前往「设置 → Cookie 认证」重新拉取并保存浏览器 Cookie、导入最新 cookies.txt 或粘贴 auth_token + ct0。"
                 .to_string(),
         );
     }
     if lower.contains("429") || lower.contains("rate limit") {
         return Some(
-            "X API rate limit (HTTP 429) reached. MediaDownload recommends increasing request delay in Settings and retrying after a short cooldown."
+            "触发 X 接口限流（HTTP 429）。建议在设置中适当调大请求间隔，稍等片刻后重试。"
                 .to_string(),
         );
     }
@@ -415,7 +434,7 @@ pub async fn fetch_x_creator_media(
         buf
     });
 
-    if let Some(rx) = cancel_rx {
+    let status = if let Some(rx) = cancel_rx {
         tokio::select! {
             _ = rx => {
                 let _ = child.kill().await;
@@ -424,15 +443,15 @@ pub async fn fetch_x_creator_media(
                 return Err("Fetch canceled by user".to_string());
             }
             res = child.wait() => {
-                res.map_err(|e| format!("gallery-dl process failed: {}", e))?;
+                res.map_err(|e| format!("gallery-dl process failed: {}", e))?
             }
         }
     } else {
         child
             .wait()
             .await
-            .map_err(|e| format!("gallery-dl process failed: {}", e))?;
-    }
+            .map_err(|e| format!("gallery-dl process failed: {}", e))?
+    };
 
     let stdout_bytes = stdout_task.await.unwrap_or_default();
     let stderr_bytes = stderr_task.await.unwrap_or_default();
@@ -446,7 +465,7 @@ pub async fn fetch_x_creator_media(
         if !stderr.trim().is_empty() {
             format!("gallery-dl error: {}", stderr.lines().take(4).collect::<Vec<_>>().join(" | "))
         } else {
-            "No media returned. Ensure valid X cookies are configured in Settings.".to_string()
+            "未返回任何媒体内容。请确认已在「设置 → Cookie 认证」保存有效的 X 登录凭证。".to_string()
         }
     })?;
 
@@ -456,6 +475,15 @@ pub async fn fetch_x_creator_media(
         req.date_start.as_deref(),
         req.date_end.as_deref(),
     );
+
+    if items.is_empty() && (!status.success() || stderr.to_lowercase().contains("[error]")) {
+        let detail = stderr.lines().take(4).collect::<Vec<_>>().join(" | ");
+        return Err(if detail.is_empty() {
+            "X 媒体拉取失败或权限不足，请前往「设置 → Cookie 认证」重新保存有效 Cookie。".to_string()
+        } else {
+            format!("X 拉取失败：{}", detail)
+        });
+    }
 
     if req.max_items > 0 && items.len() > req.max_items {
         items.truncate(req.max_items);
@@ -476,50 +504,129 @@ pub async fn fetch_x_creator_media(
     })
 }
 
-/// Probes whether `gallery-dl --cookies-from-browser <browser>` can read cookies without DPAPI/ABE errors.
-pub async fn probe_browser_cookies(
+/// Extracts cookies from the specified local browser (`firefox` / `chrome` / `edge`) into Netscape format,
+/// verifies that an active X session (`auth_token`) is genuinely present, and returns the normalized
+/// cookie text so the caller can encrypt and persist it via DPAPI.
+pub async fn extract_and_verify_browser_cookies(
     browser: &str,
     settings: &AppSettings,
     engines_dir: &Path,
-) -> Result<String, String> {
-    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
-        .ok_or_else(|| "gallery-dl is not installed yet. Please install it in Engine Manager first.".to_string())?;
-
-    let mut cmd = Command::new(&gdl);
-    cmd.arg("--dump-json")
-        .arg("--range")
-        .arg("1-1")
-        .arg("--cookies-from-browser")
-        .arg(browser);
-    if !settings.proxy_url.trim().is_empty() {
-        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    cache_dir: &Path,
+) -> Result<(String, XCookieSummary), String> {
+    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir);
+    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, engines_dir);
+    if gdl.is_none() && ytdlp.is_none() {
+        return Err("请先在「设置 → 引擎管理器」一键安装 gallery-dl 或 yt-dlp 后再拉取浏览器 Cookie。".to_string());
     }
-    cmd.arg("https://x.com/X/media");
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
 
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to test browser cookies: {}", e))?;
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if let Some(diag) = diagnose_cookie_stderr(&stderr) {
+    let _ = fs::create_dir_all(cache_dir);
+    let tmp_path = cache_dir.join(format!("browser_cookie_export_{}.txt", Uuid::new_v4()));
+    let mut combined_stderr = String::new();
+    let mut best_text = String::new();
+    let mut best_summary = XCookieSummary::default();
+
+    // Attempt 1: gallery-dl --cookies-from-browser <browser> --cookies-export <tmp_path>
+    if let Some(ref gdl_bin) = gdl {
+        let mut cmd = Command::new(gdl_bin);
+        cmd.arg("--dump-json")
+            .arg("--range")
+            .arg("1-1")
+            .arg("--cookies-from-browser")
+            .arg(browser)
+            .arg("--cookies-export")
+            .arg(&tmp_path);
+        if !settings.proxy_url.trim().is_empty() {
+            cmd.arg("--proxy").arg(settings.proxy_url.trim());
+        }
+        cmd.arg("https://x.com/X/media");
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        if let Ok(out) = cmd.output().await {
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            if !err_s.trim().is_empty() {
+                combined_stderr.push_str(&err_s);
+                combined_stderr.push('\n');
+            }
+            if let Ok(raw) = fs::read_to_string(&tmp_path) {
+                let summary = inspect_netscape_cookies(&raw);
+                if summary.has_x_auth_token || summary.total_cookies > best_summary.total_cookies {
+                    best_text = raw;
+                    best_summary = summary;
+                }
+            }
+        }
+    }
+
+    // Attempt 2 (fallback): yt-dlp --cookies-from-browser <browser> --cookies <tmp_path>
+    // Useful when gallery-dl is missing or failed to export the full browser jar.
+    if !best_summary.has_x_auth_token {
+        if let Some(ref yt_bin) = ytdlp {
+            let _ = fs::remove_file(&tmp_path);
+            let mut cmd = Command::new(yt_bin);
+            cmd.arg("--skip-download")
+                .arg("--no-warnings")
+                .arg("--ignore-errors")
+                .arg("--cookies-from-browser")
+                .arg(browser)
+                .arg("--cookies")
+                .arg(&tmp_path);
+            if !settings.proxy_url.trim().is_empty() {
+                cmd.arg("--proxy").arg(settings.proxy_url.trim());
+            }
+            cmd.arg("https://x.com/X");
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+
+            if let Ok(out) = cmd.output().await {
+                let err_s = String::from_utf8_lossy(&out.stderr);
+                if !err_s.trim().is_empty() {
+                    combined_stderr.push_str(&err_s);
+                    combined_stderr.push('\n');
+                }
+                if let Ok(raw) = fs::read_to_string(&tmp_path) {
+                    let summary = inspect_netscape_cookies(&raw);
+                    if summary.has_x_auth_token || summary.total_cookies > best_summary.total_cookies {
+                        best_text = raw;
+                        best_summary = summary;
+                    }
+                }
+            }
+        }
+    }
+
+    // Always clean up temporary plaintext cookie file immediately
+    let _ = fs::remove_file(&tmp_path);
+
+    if best_summary.has_x_auth_token {
+        return Ok((normalize_netscape_cookies(&best_text), best_summary));
+    }
+
+    if let Some(diag) = diagnose_cookie_stderr(&combined_stderr) {
         return Err(diag);
     }
-    if out.status.success() {
-        Ok(format!("Successfully read cookies from {}", browser))
-    } else if stderr.to_lowercase().contains("login") || stderr.to_lowercase().contains("401") || stderr.to_lowercase().contains("auth") {
-        Err(format!(
-            "Read {} cookie store, but no active X login session was found. Please click 'Open Browser to Sign In' and sign into x.com first.",
-            browser
-        ))
-    } else {
-        Err(format!(
-            "Browser cookie check failed ({}): {}",
-            browser,
-            stderr.lines().take(3).collect::<Vec<_>>().join(" | ")
-        ))
+
+    if best_summary.total_cookies > 0 {
+        return Err(format!(
+            "已读取 {} 浏览器 Cookie（共 {} 条），但未检测到有效的 X 登录凭证 (auth_token)。请先在该浏览器打开并登录 x.com；若 Chrome/Edge 已登录仍读不到 auth_token（受 Windows 127+ v20 加密锁影响），请改用 Firefox，或使用「导入 cookies.txt」/「Token 快捷粘贴」。",
+            browser, best_summary.total_cookies
+        ));
     }
+
+    let snippet = combined_stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(if snippet.is_empty() {
+        format!(
+            "未能从 {} 提取到任何 Cookie。请先点击「启动该浏览器打开 X 登录页」完成登录，或改用「导入 cookies.txt」/「Token 快捷粘贴」。",
+            browser
+        )
+    } else {
+        format!("从 {} 提取 Cookie 失败：{}", browser, snippet)
+    })
 }
 
 fn urlencoding_simple(s: &str) -> String {
@@ -605,5 +712,14 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].thumb_url, "https://pbs.twimg.com/thumb1.jpg?name=small");
         assert_eq!(items[1].thumb_url, "https://pbs.twimg.com/thumb2.jpg?name=small");
+    }
+
+    #[test]
+    fn test_diagnose_cookie_stderr_patterns() {
+        assert!(diagnose_cookie_stderr("[twitter][error] AuthorizationError: 401 Unauthorized").unwrap().contains("401/403"));
+        assert!(diagnose_cookie_stderr("Failed to decrypt with DPAPI (v20)").unwrap().contains("v20"));
+        assert!(diagnose_cookie_stderr("Could not copy Chrome cookie database").unwrap().contains("锁定"));
+        assert!(diagnose_cookie_stderr("HTTP Error 429: Too Many Requests").unwrap().contains("429"));
+        assert!(diagnose_cookie_stderr("normal info output").is_none());
     }
 }

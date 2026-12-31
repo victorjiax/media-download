@@ -121,21 +121,29 @@ pub async fn check_all_engines(settings: &AppSettings, engines_dir: &Path) -> En
     let ff_path = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, engines_dir);
     let tg_path = resolve_engine_path("tg-engine", "", engines_dir);
 
-    let ytdlp_ver = match &ytdlp_path {
-        Some(p) => probe_version(p, &["--version"]).await,
-        None => String::new(),
-    };
-    let gdl_ver = match &gdl_path {
-        Some(p) => probe_version(p, &["--version"]).await,
-        None => String::new(),
-    };
-    let ff_ver = match &ff_path {
-        Some(p) => {
-            let v = probe_version(p, &["-version"]).await;
-            v.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+    let (ytdlp_ver, gdl_ver, ff_ver) = tokio::join!(
+        async {
+            match &ytdlp_path {
+                Some(p) => probe_version(p, &["--version"]).await,
+                None => String::new(),
+            }
+        },
+        async {
+            match &gdl_path {
+                Some(p) => probe_version(p, &["--version"]).await,
+                None => String::new(),
+            }
+        },
+        async {
+            match &ff_path {
+                Some(p) => {
+                    let v = probe_version(p, &["-version"]).await;
+                    v.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+                }
+                None => String::new(),
+            }
         }
-        None => String::new(),
-    };
+    );
 
     EngineStatusReport {
         ytdlp: EngineInfo {

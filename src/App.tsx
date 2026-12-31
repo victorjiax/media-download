@@ -218,6 +218,9 @@ export function App() {
           copy[idx] = updated;
           return copy;
         });
+        if (updated.status === "done") {
+          refreshBootstrap();
+        }
       })
       .then((u) => unsubs.push(u));
 
@@ -485,8 +488,18 @@ export function App() {
             <div className="px-2.5 py-2 rounded-lg bg-card border border-border space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-muted">X Cookie</span>
-                <span className={bootstrap.hasXCookie ? "text-success font-medium" : "text-warning"}>
-                  {bootstrap.hasXCookie ? "OK" : "—"}
+                <span
+                  className={
+                    bootstrap.hasXCookie && bootstrap.xCookieHasAuthToken !== false
+                      ? "text-success font-medium"
+                      : "text-warning font-medium"
+                  }
+                >
+                  {bootstrap.hasXCookie
+                    ? bootstrap.xCookieHasAuthToken === false
+                      ? "Web"
+                      : "OK"
+                    : "—"}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -613,6 +626,7 @@ export function App() {
               isPortable={bootstrap.isPortable}
               dataDir={bootstrap.dataDir}
               hasXCookie={bootstrap.hasXCookie}
+              xCookieHasAuthToken={bootstrap.hasXCookie && bootstrap.xCookieHasAuthToken !== false}
               hasTgApiHash={bootstrap.hasTgApiHash}
               availableUpdate={availableUpdate}
               checkingUpdate={checkingUpdate}

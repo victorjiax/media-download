@@ -42,12 +42,24 @@ interface Props {
 }
 
 function renderProxyUrl(site: TgProxySite, failure?: GuestFailure): string {
-  let out = site.urlTemplate;
-  if (failure) {
-    out = out
-      .replace("{url}", encodeURIComponent(failure.input))
-      .replace("{channel}", encodeURIComponent(failure.channel || ""))
-      .replace("{id}", encodeURIComponent(failure.messageId || ""));
+  const tpl = site.urlTemplate;
+  const needsChannel = tpl.includes("{channel}");
+  const channel = (failure?.channel || "").trim();
+  const messageId = (failure?.messageId || "").trim();
+  if (needsChannel && !channel) {
+    try {
+      return new URL(tpl.replace(/\{[^}]+\}/g, "")).origin + "/";
+    } catch {
+      return "https://t.me/";
+    }
+  }
+  let out = tpl
+    .replace("{url}", encodeURIComponent(failure?.input || ""))
+    .replace("{channel}", encodeURIComponent(channel))
+    .replace("{id}", encodeURIComponent(messageId));
+  // Clean trailing slash if optional {id} was empty
+  if (tpl.includes("{id}") && !messageId) {
+    out = out.replace(/\/+$/, "");
   }
   return out;
 }

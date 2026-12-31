@@ -289,6 +289,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_x_cookies_text,
             commands::save_x_tokens,
+            commands::clear_x_cookies,
             commands::save_tg_api_credentials,
             commands::launch_browser_login,
             commands::test_browser_cookies,

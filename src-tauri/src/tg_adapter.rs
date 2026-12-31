@@ -313,9 +313,9 @@ pub fn extract_guest_media_from_html(
     let too_big = html.contains("Media is too big")
         || html.contains("tgme_widget_message_video_player") && !html.contains("<video");
 
-    let video_re = Regex::new(r#"<video[^>]+src="([^"]+)""#).unwrap();
-    let photo_re = Regex::new(r#"tgme_widget_message_photo_wrap[^>]+style="[^"]*background-image:url\('([^']+)'\)"#).unwrap();
-    let video_thumb_re = Regex::new(r#"tgme_widget_message_video_thumb[^>]+style="[^"]*background-image:url\('([^']+)'\)"#).unwrap();
+    let video_re = Regex::new(r#"<video[^>]+src=["']([^"']+)["']"#).unwrap();
+    let photo_re = Regex::new(r#"tgme_widget_message_photo_wrap[^>]+style=["'][^"']*background-image\s*:\s*url\(\s*['"]?([^'")\s]+)['"]?\s*\)"#).unwrap();
+    let video_thumb_re = Regex::new(r#"tgme_widget_message_video_thumb[^>]+style=["'][^"']*background-image\s*:\s*url\(\s*['"]?([^'")\s]+)['"]?\s*\)"#).unwrap();
     let text_re = Regex::new(r#"<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)</div>"#).unwrap();
     let tag_re = Regex::new(r"<[^>]+>").unwrap();
     let post_id_re = Regex::new(r#"data-post="[^"/]+/(\d+)""#).unwrap();

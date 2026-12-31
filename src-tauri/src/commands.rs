@@ -1,4 +1,6 @@
-use crate::config::{load_secret_file, migrate_portable_config_dir, save_secret_file, AppPaths, AppSettings};
+use crate::config::{
+    delete_secret_file, load_secret_file, migrate_portable_config_dir, save_secret_file, AppPaths, AppSettings,
+};
 use crate::db::{Database, DownloadTaskRecord, SubscriptionRecord, XCreatorHistory, XMediaItem};
 use crate::engines::{check_all_engines, download_managed_engine, EngineStatusReport};
 use crate::proxy_media::build_http_client;
@@ -9,9 +11,13 @@ use crate::tg_adapter::{
 use crate::updater::{
     check_for_updates, download_update_package, spawn_self_replace_updater, UpdateCheckResult, CURRENT_VERSION,
 };
-use crate::utils::{build_x_netscape_cookies, scrub_sensitive_logs};
+use crate::utils::{
+    build_x_netscape_cookies, inspect_netscape_cookies, normalize_netscape_cookies, scrub_sensitive_logs,
+};
 use crate::web_adapter::{inspect_web_stream, WebInspectRequest, WebInspectResult};
-use crate::x_adapter::{fetch_x_creator_media, probe_browser_cookies, XFetchRequest, XFetchResult};
+use crate::x_adapter::{
+    extract_and_verify_browser_cookies, fetch_x_creator_media, XFetchRequest, XFetchResult,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,6 +66,7 @@ pub struct AppBootstrapInfo {
     pub data_dir: String,
     pub archive_count: i64,
     pub has_x_cookie: bool,
+    pub x_cookie_has_auth_token: bool,
     pub has_tg_api_hash: bool,
 }
 
@@ -67,7 +74,16 @@ pub struct AppBootstrapInfo {
 pub fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo, String> {
     let settings = state.current_settings();
     let archive_count = state.db.archive_count().unwrap_or(0);
-    let has_x_cookie = load_secret_file(&state.paths.secrets_dir, "x_cookies").is_some();
+    let saved_cookie = load_secret_file(&state.paths.secrets_dir, "x_cookies");
+    let cookie_summary = saved_cookie.as_deref().map(inspect_netscape_cookies);
+    let has_x_cookie = cookie_summary
+        .as_ref()
+        .map(|s| s.total_cookies > 0)
+        .unwrap_or(false);
+    let x_cookie_has_auth_token = cookie_summary
+        .as_ref()
+        .map(|s| s.has_x_auth_token)
+        .unwrap_or(false);
     let has_tg_api_hash = load_secret_file(&state.paths.secrets_dir, "tg_api_hash").is_some();
     Ok(AppBootstrapInfo {
         settings,
@@ -76,6 +92,7 @@ pub fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo
         data_dir: state.paths.data_dir.to_string_lossy().to_string(),
         archive_count,
         has_x_cookie,
+        x_cookie_has_auth_token,
         has_tg_api_hash,
     })
 }
@@ -93,15 +110,37 @@ pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Resul
 
 // ---- Secrets & Credentials (Windows DPAPI Protected) ----
 #[tauri::command]
-pub fn save_x_cookies_text(state: State<'_, AppState>, content: String) -> Result<(), String> {
+pub fn save_x_cookies_text(state: State<'_, AppState>, content: String) -> Result<String, String> {
     if content.trim().is_empty() {
-        return Err("Cookie content cannot be empty".to_string());
+        return Err("Cookie 内容不能为空".to_string());
     }
-    save_secret_file(&state.paths.secrets_dir, "x_cookies", &content)?;
+    let normalized = normalize_netscape_cookies(&content);
+    let summary = inspect_netscape_cookies(&normalized);
+    if summary.total_cookies == 0 {
+        return Err(
+            "未识别到有效的 Netscape cookies.txt 格式（需要 Tab 分隔的 7 列 Cookie 记录）。请使用「Get cookies.txt LOCALLY」扩展导出 Netscape 格式，或改用「Token 快捷粘贴」。"
+                .to_string(),
+        );
+    }
+    save_secret_file(&state.paths.secrets_dir, "x_cookies", &normalized)?;
     // Sync decrypted runtime file for yt-dlp/gallery-dl subprocesses
-    fs::write(&state.paths.runtime_cookie_path, content.as_bytes()).map_err(|e| e.to_string())?;
-    state.log_line("Imported cookies.txt securely");
-    Ok(())
+    fs::write(&state.paths.runtime_cookie_path, normalized.as_bytes()).map_err(|e| e.to_string())?;
+    state.log_line(&format!(
+        "Imported cookies.txt securely ({} total, {} X, auth_token={})",
+        summary.total_cookies, summary.x_cookie_count, summary.has_x_auth_token
+    ));
+    if summary.has_x_auth_token {
+        Ok(format!(
+            "已加密保存 cookies.txt（共 {} 条，含有效 X 登录凭证 auth_token{}）",
+            summary.total_cookies,
+            if summary.has_x_ct0 { " + ct0" } else { "" }
+        ))
+    } else {
+        Ok(format!(
+            "已加密保存 cookies.txt（共 {} 条），但未检测到 X 的 auth_token（网页流媒体可用；若拉取 X 仍报权限不足，请确认在 x.com 登录后再导出）",
+            summary.total_cookies
+        ))
+    }
 }
 
 #[tauri::command]
@@ -113,6 +152,14 @@ pub fn save_x_tokens(state: State<'_, AppState>, auth_token: String, ct0: String
     save_secret_file(&state.paths.secrets_dir, "x_cookies", &netscape)?;
     fs::write(&state.paths.runtime_cookie_path, netscape.as_bytes()).map_err(|e| e.to_string())?;
     state.log_line("Saved X auth_token and ct0 securely");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_x_cookies(state: State<'_, AppState>) -> Result<(), String> {
+    delete_secret_file(&state.paths.secrets_dir, "x_cookies");
+    let _ = fs::remove_file(&state.paths.runtime_cookie_path);
+    state.log_line("Cleared saved X/Web cookies");
     Ok(())
 }
 
@@ -228,12 +275,47 @@ pub fn launch_browser_login(state: State<'_, AppState>, browser: String, url: St
     }
 }
 
-/// Immediately tests whether `gallery-dl --cookies-from-browser <browser>` can read X cookies cleanly.
+/// Extracts cookies from the chosen browser, verifies an active X session (`auth_token`),
+/// encrypts and persists them via DPAPI (`x_cookies`), and syncs `cookies.runtime.txt`
+/// so subsequent X fetches and downloads work even while the browser is running.
 #[tauri::command]
 pub async fn test_browser_cookies(state: State<'_, AppState>, browser: String) -> Result<String, String> {
     let settings = state.current_settings();
-    state.log_line(&format!("Testing browser cookie extraction: {}", browser));
-    probe_browser_cookies(&browser, &settings, &state.paths.engines_dir).await
+    let b = browser.trim().to_lowercase();
+    state.log_line(&format!("Extracting & saving browser cookies from: {}", b));
+    let (cookie_text, summary) = extract_and_verify_browser_cookies(
+        &b,
+        &settings,
+        &state.paths.engines_dir,
+        &state.paths.cache_dir,
+    )
+    .await?;
+
+    save_secret_file(&state.paths.secrets_dir, "x_cookies", &cookie_text)?;
+    fs::write(&state.paths.runtime_cookie_path, cookie_text.as_bytes())
+        .map_err(|e| format!("写入运行时 Cookie 失败: {}", e))?;
+
+    // Persist selected browser name and switch mode to saved encrypted cookie snapshot
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.cookie_browser = b.clone();
+        s.cookie_mode = "file".to_string();
+        if let Ok(serialized) = serde_json::to_string(&*s) {
+            let _ = state.db.set_kv("app_settings", &serialized);
+        }
+    }
+
+    state.log_line(&format!(
+        "Extracted & encrypted cookies from {} ({} total, {} X, auth_token={}, ct0={})",
+        b, summary.total_cookies, summary.x_cookie_count, summary.has_x_auth_token, summary.has_x_ct0
+    ));
+    Ok(format!(
+        "已从 {} 提取并加密保存 X 登录凭证（含 auth_token{}，共 {} 条 X Cookie / {} 条总计），重启后依然有效。",
+        b.to_uppercase(),
+        if summary.has_x_ct0 { " + ct0" } else { "" },
+        summary.x_cookie_count,
+        summary.total_cookies
+    ))
 }
 
 /// Updates portable local config directory (`config_dir=` inside `portable.flag`) and migrates files cleanly.
@@ -758,6 +840,10 @@ pub async fn sync_subscription(
             None,
         )
         .await?;
+        let _ = state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url);
+        if !res.items.is_empty() {
+            let _ = state.db.save_x_media_items(&res.items);
+        }
         let mut newest = sub.last_cursor.clone();
         for item in &res.items {
             let akey = format!("X:{}", item.id);
@@ -767,7 +853,50 @@ pub async fn sync_subscription(
             if newest.is_empty() || item.tweet_id > newest {
                 newest = item.tweet_id.clone();
             }
-            let ext = if item.media_type == "image" { "jpg" } else { "mp4" };
+            let is_ytdl_or_hls = item.media_url.starts_with("ytdl:")
+                || item.media_url.to_lowercase().contains(".m3u8");
+            let normalized_url = item
+                .media_url
+                .strip_prefix("ytdl:")
+                .unwrap_or(&item.media_url)
+                .to_string();
+            let ext = serde_json::from_str::<Value>(&item.metadata_json)
+                .ok()
+                .and_then(|m| {
+                    m.get("extension")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                })
+                .filter(|s| !s.is_empty() && s != "m3u8")
+                .unwrap_or_else(|| {
+                    if item.media_type == "image" {
+                        "jpg".to_string()
+                    } else {
+                        "mp4".to_string()
+                    }
+                });
+            let engine = if is_ytdl_or_hls {
+                "yt-dlp + FFmpeg".to_string()
+            } else if item.media_type == "image" {
+                format!("gallery-dl · {}", ext.to_uppercase())
+            } else {
+                "direct · MP4".to_string()
+            };
+            let payload = if is_ytdl_or_hls {
+                json!({
+                    "mode": "merge",
+                    "useCookies": true,
+                    "caption": item.title,
+                    "publishDate": item.date
+                })
+            } else {
+                json!({
+                    "directMedia": true,
+                    "isGif": item.media_type == "gif",
+                    "caption": item.title,
+                    "publishDate": item.date
+                })
+            };
             let enq = state
                 .scheduler
                 .enqueue(
@@ -778,27 +907,19 @@ pub async fn sync_subscription(
                     Arc::clone(&state.tg),
                     EnqueueTaskRequest {
                         platform: "X".to_string(),
-                        engine: if item.media_type == "image" {
-                            "gallery-dl · orig".to_string()
-                        } else {
-                            "direct · MP4".to_string()
-                        },
+                        engine,
                         title: if item.title.is_empty() {
                             format!("@{} {}", item.creator_handle, item.tweet_id)
                         } else {
                             item.title.clone()
                         },
                         author: item.creator_handle.clone(),
-                        source_url: item.media_url.clone(),
+                        source_url: normalized_url,
                         archive_key: Some(akey),
                         media_id: item.id.clone(),
-                        ext: ext.to_string(),
+                        ext,
                         is_livestream: false,
-                        payload: json!({
-                            "directMedia": true,
-                            "isGif": item.media_type == "gif",
-                            "caption": item.title
-                        }),
+                        payload,
                     },
                 )
                 .await?;

@@ -38,6 +38,7 @@ interface Props {
   isPortable: boolean;
   dataDir: string;
   hasXCookie: boolean;
+  xCookieHasAuthToken: boolean;
   hasTgApiHash: boolean;
   availableUpdate: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -56,6 +57,7 @@ export function SettingsPage({
   isPortable,
   dataDir,
   hasXCookie,
+  xCookieHasAuthToken,
   hasTgApiHash,
   availableUpdate,
   checkingUpdate,
@@ -68,7 +70,7 @@ export function SettingsPage({
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [cookieTab, setCookieTab] = useState<"browser" | "file" | "token">(
-    settings.cookieMode === "browser" ? "browser" : "file"
+    hasXCookie ? "file" : "browser"
   );
   const [authToken, setAuthToken] = useState("");
   const [ct0, setCt0] = useState("");
@@ -133,13 +135,10 @@ export function SettingsPage({
     await onSaveSettings(next);
   };
 
-  const handleSelectCookieTab = async (tab: "browser" | "file" | "token") => {
+  // Switching tabs only changes the active input form; it NEVER overwrites or invalidates saved cookies.
+  const handleSelectCookieTab = (tab: "browser" | "file" | "token") => {
     setCookieTab(tab);
     setCookieTestResult(null);
-    const nextMode: "browser" | "file" = tab === "browser" ? "browser" : "file";
-    if (draft.cookieMode !== nextMode) {
-      await persistPatch({ cookieMode: nextMode });
-    }
   };
 
   const handleLaunchBrowserLogin = async () => {
@@ -159,11 +158,24 @@ export function SettingsPage({
     try {
       const msg = await api.testBrowserCookies(draft.cookieBrowser);
       setCookieTestResult({ ok: true, msg });
+      await onRefreshBootstrap();
       onNotify(msg);
     } catch (e) {
       setCookieTestResult({ ok: false, msg: String(e) });
     } finally {
       setTestingCookie(false);
+    }
+  };
+
+  const handleClearSavedCookies = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.clearXCookies();
+      setCookieTestResult(null);
+      await onRefreshBootstrap();
+      onNotify(t.settings.clearCookies);
+    } catch (e) {
+      onNotify(String(e));
     }
   };
 
@@ -205,12 +217,12 @@ export function SettingsPage({
     if (!file) return;
     try {
       const text = await file.text();
-      await api.saveXCookiesText(text);
+      const msg = await api.saveXCookiesText(text);
       if (draft.cookieMode !== "file") {
         await persistPatch({ cookieMode: "file" });
       }
       await onRefreshBootstrap();
-      onNotify("cookies.txt encrypted & saved (DPAPI)");
+      onNotify(msg || "cookies.txt encrypted & saved (DPAPI)");
     } catch (e) {
       onNotify(String(e));
     }
@@ -316,18 +328,45 @@ export function SettingsPage({
             <h3 className="font-semibold text-sm">{t.settings.cookieTitle}</h3>
             <span
               className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                draft.cookieMode === "browser" || hasXCookie
+                hasXCookie && xCookieHasAuthToken
                   ? "bg-success/15 text-success"
                   : "bg-warning/15 text-warning"
               }`}
             >
-              {draft.cookieMode === "browser"
-                ? `${draft.cookieBrowser.toUpperCase()}`
-                : hasXCookie
+              {hasXCookie && xCookieHasAuthToken
                 ? t.settings.installed
+                : hasXCookie
+                ? "Web Only"
                 : t.settings.missing}
             </span>
           </div>
+
+          {hasXCookie && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs ${
+                xCookieHasAuthToken
+                  ? "bg-success/10 border-success/30 text-success"
+                  : "bg-warning/10 border-warning/30 text-warning"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                {xCookieHasAuthToken ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="leading-snug">
+                  {xCookieHasAuthToken ? t.settings.cookieSavedAuth : t.settings.cookieSavedNoAuth}
+                </span>
+              </div>
+              <button
+                onClick={handleClearSavedCookies}
+                className="px-2 py-1 rounded bg-bg/80 border border-border text-muted hover:text-error hover:border-error text-[11px] cursor-pointer shrink-0"
+              >
+                {t.settings.clearCookies}
+              </button>
+            </div>
+          )}
 
           {/* 3-Tab Switcher */}
           <div className="inline-flex w-full rounded-lg bg-bg p-1 border border-border text-xs">
@@ -372,7 +411,6 @@ export function SettingsPage({
                   value={draft.cookieBrowser}
                   onChange={(e) =>
                     persistPatch({
-                      cookieMode: "browser",
                       cookieBrowser: e.target.value as "firefox" | "chrome" | "edge",
                     })
                   }
@@ -456,7 +494,10 @@ export function SettingsPage({
                   type="file"
                   accept=".txt"
                   className="hidden"
-                  onChange={(e) => handleFileInputCookies(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    handleFileInputCookies(e.target.files?.[0] || null);
+                    e.target.value = "";
+                  }}
                 />
               </label>
             </div>

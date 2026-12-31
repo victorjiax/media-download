@@ -197,7 +197,7 @@ func (m *TGManager) Connect(cfg AuthConfig) error {
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "MediaDownload Desktop",
 			SystemVersion:  "Windows",
-			AppVersion:     "1.2.0",
+			AppVersion:     "1.2.1",
 			SystemLangCode: "en",
 			LangCode:       "en",
 		},

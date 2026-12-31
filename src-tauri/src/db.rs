@@ -197,6 +197,16 @@ impl Database {
     pub fn upsert_x_creator(&self, handle: &str, display_name: &str, avatar_url: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().to_rfc3339();
+        // Reuse existing case-insensitive handle row to avoid duplicate `@nasa` vs `NASA` entries
+        let existing_handle: Option<String> = conn
+            .query_row(
+                "SELECT handle FROM x_creator_history WHERE lower(handle) = lower(?1) LIMIT 1",
+                params![handle],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let target_handle = existing_handle.as_deref().unwrap_or(handle);
         conn.execute(
             "INSERT INTO x_creator_history(handle, display_name, avatar_url, last_fetched_at, subscribed)
              VALUES (?1, ?2, ?3, ?4, 0)
@@ -204,7 +214,7 @@ impl Database {
                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE x_creator_history.display_name END,
                avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE x_creator_history.avatar_url END,
                last_fetched_at = excluded.last_fetched_at",
-            params![handle, display_name, avatar_url, now],
+            params![target_handle, display_name, avatar_url, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -215,7 +225,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT h.handle, h.display_name, h.avatar_url, h.last_fetched_at,
-                        (SELECT COUNT(*) FROM x_media_cache c WHERE c.creator_handle = h.handle) as cnt,
+                        (SELECT COUNT(*) FROM x_media_cache c WHERE lower(c.creator_handle) = lower(h.handle)) as cnt,
                         EXISTS(SELECT 1 FROM subscriptions s WHERE s.platform = 'X' AND lower(s.source_key) = lower(h.handle)) as sub
                  FROM x_creator_history h
                  ORDER BY h.last_fetched_at DESC",

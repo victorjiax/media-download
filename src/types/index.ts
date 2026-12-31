@@ -85,6 +85,7 @@ export interface AppBootstrapInfo {
   dataDir: string;
   archiveCount: number;
   hasXCookie: boolean;
+  xCookieHasAuthToken?: boolean;
   hasTgApiHash: boolean;
 }
 

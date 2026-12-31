@@ -107,9 +107,15 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
           {failedTasks.length > 0 && (
             <button
               onClick={async () => {
+                let errors = 0;
                 for (const x of failedTasks) {
-                  await api.resumeDownloadTask(x.id);
+                  try {
+                    await api.resumeDownloadTask(x.id);
+                  } catch {
+                    errors += 1;
+                  }
                 }
+                if (errors > 0) onNotify(`Failed to retry ${errors} task(s)`);
                 onRefresh();
               }}
               className="px-3 py-1.5 rounded-lg bg-error/10 border border-error/40 text-error hover:bg-error/20 cursor-pointer flex items-center gap-1"
@@ -120,9 +126,15 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
           )}
           <button
             onClick={async () => {
+              let errors = 0;
               for (const x of tasks.filter((k) => k.status === "paused" || k.status === "error")) {
-                await api.resumeDownloadTask(x.id);
+                try {
+                  await api.resumeDownloadTask(x.id);
+                } catch {
+                  errors += 1;
+                }
               }
+              if (errors > 0) onNotify(`Failed to resume ${errors} task(s)`);
               onRefresh();
             }}
             className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
@@ -131,9 +143,15 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
           </button>
           <button
             onClick={async () => {
+              let errors = 0;
               for (const x of running) {
-                await api.pauseDownloadTask(x.id);
+                try {
+                  await api.pauseDownloadTask(x.id);
+                } catch {
+                  errors += 1;
+                }
               }
+              if (errors > 0) onNotify(`Failed to pause ${errors} task(s)`);
               onRefresh();
             }}
             className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"

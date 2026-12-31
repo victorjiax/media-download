@@ -86,8 +86,9 @@ export function formatDuration(sec?: number): string {
 export const api = {
   getBootstrapInfo: () => invoke<AppBootstrapInfo>("get_bootstrap_info"),
   saveSettings: (settings: AppSettings) => invoke<void>("save_settings", { settings }),
-  saveXCookiesText: (content: string) => invoke<void>("save_x_cookies_text", { content }),
+  saveXCookiesText: (content: string) => invoke<string>("save_x_cookies_text", { content }),
   saveXTokens: (authToken: string, ct0: string) => invoke<void>("save_x_tokens", { authToken, ct0 }),
+  clearXCookies: () => invoke<void>("clear_x_cookies"),
   saveTgApiCredentials: (apiId: number, apiHash: string) =>
     invoke<void>("save_tg_api_credentials", { apiId, apiHash }),
   launchBrowserLogin: (browser: string, url: string) =>

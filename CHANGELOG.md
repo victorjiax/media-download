@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.2.1] - 2026-12-31
+
+### Fixed
+- **Browser Cookie Pull & DPAPI Persistence** (`x_adapter.rs`, `commands.rs`, `utils.rs`, `SettingsPage.tsx`):
+  - Pulling cookies from Firefox / Chrome / Edge now **exports** Netscape cookies via `gallery-dl --cookies-export` (with `yt-dlp` fallback), **verifies that an active X `auth_token` session actually exists** (eliminating false positives), and **immediately encrypts & persists them via Windows DPAPI** (`secrets/x_cookies.enc` + `cookies.runtime.txt`).
+  - Subsequent X fetches and web downloads prioritize the saved encrypted cookie snapshot so running Chrome/Edge never causes SQLite DB lock failures or permission errors.
+  - Clicking Cookie auth tabs in Settings no longer silently overwrites `cookieMode` or invalidates previously saved cookies.
+  - Added saved cookie status bar (distinguishing verified X `auth_token` vs Web-only cookies), **Clear Saved Cookies** button, file input reset for re-importing edited `cookies.txt`, and live sidebar `X Cookie` status sync.
+- **X Auth Diagnostics & Empty Fetch Protection** (`x_adapter.rs`): Recognizes `AuthorizationError` / HTTP 401 / 403 / DB-lock errors with clear Chinese guidance and prevents failed empty fetches from creating ghost entries in creator history.
+- **X Subscription Sync HLS & True Extensions** (`commands.rs`): Routes `ytdl:` / `.m3u8` videos through `yt-dlp + FFmpeg` and preserves true image extensions (`.png`, `.webp`, `.jpg`) during subscription incremental sync.
+- **Case-Insensitive X Creator Counts & Deduplication** (`db.rs`): Unified `lower(handle)` matching across `upsert_x_creator` and `list_x_creators` so `@nasa` and `NASA` never diverge or show `0`.
+- **Real Tweet Publish Dates in Output Paths** (`scheduler.rs`, `XPage.tsx`): `{YYYY-MM}` and `{date}` placeholders now use the tweet's real publish date (`publishDate`) and item index instead of always using `Utc::now()`.
+- **X Lightbox HD Preview Fallback** (`XPage.tsx`): Uses `name=large` (under the 10MB proxy cap) with graceful `onError` fallback to `thumbUrl`.
+- **Telegram Guest Parser & Fallback URL Guard** (`tg_adapter.rs`, `TelegramPage.tsx`): Supports single-quoted, double-quoted, and unquoted `background-image:url(...)`, and guards against broken template URLs when `channel` is empty.
+- **Queue Batch Resilience, Live Archive Counter & Parallel Engine Checks** (`QueuePage.tsx`, `App.tsx`, `engines.rs`): Isolated per-task errors in batch retry/resume/pause loops, live-refreshed sidebar archive count on completion, and parallelized engine version checks via `tokio::join!`.
+
+---
+
 ## [v1.2.0] - 2026-12-31
 
 ### Added
