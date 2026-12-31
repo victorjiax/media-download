@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { FolderOpen, Pause, Play, RotateCcw, Search, Square, Trash2 } from "lucide-react";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n";
 import { api, formatBytes, formatEta, formatSpeed, isTauriRuntime } from "../lib/api";
 import type { DownloadTaskRecord } from "../types";
@@ -39,7 +38,7 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
   const handleOpenFolder = async (filePath: string) => {
     if (!isTauriRuntime() || !filePath) return;
     try {
-      await revealItemInDir(filePath);
+      await api.revealLocalFile(filePath);
     } catch (e) {
       onNotify(String(e));
     }

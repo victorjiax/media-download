@@ -1,13 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, Download, FileText, FolderOpen, RefreshCw, ShieldCheck, Upload } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileText,
+  FolderCog,
+  FolderOpen,
+  Globe,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { DEFAULT_TG_GUEST_PROXIES } from "../App";
 import type { Dict } from "../i18n";
 import { api, isTauriRuntime } from "../lib/api";
-import type { AppSettings, EngineStatusReport, Lang, ThemeMode } from "../types";
+import type { AppSettings, EngineStatusReport, Lang, TgProxySite, ThemeMode } from "../types";
 
 interface Props {
   t: Dict;
   settings: AppSettings;
+  isPortable: boolean;
+  dataDir: string;
   hasXCookie: boolean;
   hasTgApiHash: boolean;
   onSaveSettings: (s: AppSettings) => Promise<void>;
@@ -19,6 +38,8 @@ interface Props {
 export function SettingsPage({
   t,
   settings,
+  isPortable,
+  dataDir,
   hasXCookie,
   hasTgApiHash,
   onSaveSettings,
@@ -27,10 +48,22 @@ export function SettingsPage({
   onNotify,
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const [cookieTab, setCookieTab] = useState<"browser" | "file" | "token">(
+    settings.cookieMode === "browser" ? "browser" : "file"
+  );
   const [authToken, setAuthToken] = useState("");
   const [ct0, setCt0] = useState("");
+  const [testingCookie, setTestingCookie] = useState(false);
+  const [cookieTestResult, setCookieTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
   const [tgApiId, setTgApiId] = useState(settings.tgApiId ? String(settings.tgApiId) : "");
   const [tgApiHash, setTgApiHash] = useState("");
+
+  // TG guest proxy site add form
+  const [newProxyName, setNewProxyName] = useState("");
+  const [newProxyUrl, setNewProxyUrl] = useState("");
+  const [newProxyKind, setNewProxyKind] = useState<"web" | "mirror">("web");
+
   const [engines, setEngines] = useState<EngineStatusReport | null>(null);
   const [installingEngine, setInstallingEngine] = useState<string | null>(null);
   const [engineProgress, setEngineProgress] = useState<{ engine: string; percent: number } | null>(null);
@@ -40,6 +73,11 @@ export function SettingsPage({
     setDraft(settings);
     setTgApiId(settings.tgApiId ? String(settings.tgApiId) : "");
   }, [settings]);
+
+  const hasUnsavedChanges = useMemo(
+    () => JSON.stringify(draft) !== JSON.stringify(settings),
+    [draft, settings]
+  );
 
   const loadEngines = async () => {
     if (!isTauriRuntime()) return;
@@ -65,6 +103,46 @@ export function SettingsPage({
     return () => unsub?.();
   }, []);
 
+  const persistPatch = async (patch: Partial<AppSettings>) => {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    await onSaveSettings(next);
+  };
+
+  const handleSelectCookieTab = async (tab: "browser" | "file" | "token") => {
+    setCookieTab(tab);
+    setCookieTestResult(null);
+    const nextMode: "browser" | "file" = tab === "browser" ? "browser" : "file";
+    if (draft.cookieMode !== nextMode) {
+      await persistPatch({ cookieMode: nextMode });
+    }
+  };
+
+  const handleLaunchBrowserLogin = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await api.launchBrowserLogin(draft.cookieBrowser, "https://x.com/login");
+      onNotify(msg);
+    } catch (e) {
+      onNotify(String(e));
+    }
+  };
+
+  const handleTestBrowserCookie = async () => {
+    if (!isTauriRuntime()) return;
+    setTestingCookie(true);
+    setCookieTestResult(null);
+    try {
+      const msg = await api.testBrowserCookies(draft.cookieBrowser);
+      setCookieTestResult({ ok: true, msg });
+      onNotify(msg);
+    } catch (e) {
+      setCookieTestResult({ ok: false, msg: String(e) });
+    } finally {
+      setTestingCookie(false);
+    }
+  };
+
   const handleBrowseDownloadDir = async () => {
     if (!isTauriRuntime()) return;
     try {
@@ -81,16 +159,70 @@ export function SettingsPage({
     }
   };
 
+  const handleChangePortableConfigDir = async () => {
+    if (!isTauriRuntime() || !isPortable) return;
+    try {
+      const selected = await openFileDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: dataDir || undefined,
+      });
+      if (typeof selected === "string" && selected) {
+        await api.updatePortableConfigDir(selected);
+        await onRefreshBootstrap();
+        onNotify(t.settings.configDirMigratedRestart);
+      }
+    } catch (e) {
+      onNotify(String(e));
+    }
+  };
+
   const handleFileInputCookies = async (file: File | null) => {
     if (!file) return;
     try {
       const text = await file.text();
       await api.saveXCookiesText(text);
+      if (draft.cookieMode !== "file") {
+        await persistPatch({ cookieMode: "file" });
+      }
       await onRefreshBootstrap();
       onNotify("cookies.txt encrypted & saved (DPAPI)");
     } catch (e) {
       onNotify(String(e));
     }
+  };
+
+  const handleAddTgProxy = async () => {
+    const name = newProxyName.trim();
+    const urlTemplate = newProxyUrl.trim();
+    if (!name || !urlTemplate) return;
+    if (!(urlTemplate.startsWith("http://") || urlTemplate.startsWith("https://"))) {
+      onNotify("URL must start with http:// or https://");
+      return;
+    }
+    const nextList: TgProxySite[] = [
+      ...(draft.tgGuestProxies || []),
+      { name, urlTemplate, kind: newProxyKind, enabled: true },
+    ];
+    setNewProxyName("");
+    setNewProxyUrl("");
+    await persistPatch({ tgGuestProxies: nextList });
+  };
+
+  const handleToggleTgProxy = async (idx: number) => {
+    const nextList = (draft.tgGuestProxies || []).map((item, i) =>
+      i === idx ? { ...item, enabled: !item.enabled } : item
+    );
+    await persistPatch({ tgGuestProxies: nextList });
+  };
+
+  const handleDeleteTgProxy = async (idx: number) => {
+    const nextList = (draft.tgGuestProxies || []).filter((_, i) => i !== idx);
+    await persistPatch({ tgGuestProxies: nextList });
+  };
+
+  const handleResetTgProxies = async () => {
+    await persistPatch({ tgGuestProxies: DEFAULT_TG_GUEST_PROXIES });
   };
 
   const handleInstallEngine = async (name: string) => {
@@ -116,122 +248,209 @@ export function SettingsPage({
     .replace("{title}", "Artemis")
     .replace("{ext}", "mp4");
 
+  const proxySites = draft.tgGuestProxies || [];
+
   return (
-    <div className="p-4 md:p-5 space-y-4 max-w-5xl pb-12">
-      {/* Row 1: Cookie Auth & Telegram API Credentials */}
+    <div className="p-4 md:p-5 space-y-4 max-w-5xl pb-24">
+      {/* Row 1: 3-Tab Cookie Auth & Telegram API Credentials */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-card border border-border rounded-xl p-4 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="font-semibold text-sm">{t.settings.cookieTitle}</h3>
             <span
               className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                hasXCookie ? "bg-success/15 text-success" : "bg-warning/15 text-warning"
+                draft.cookieMode === "browser" || hasXCookie
+                  ? "bg-success/15 text-success"
+                  : "bg-warning/15 text-warning"
               }`}
             >
-              {hasXCookie ? t.settings.installed : t.settings.missing}
+              {draft.cookieMode === "browser"
+                ? `${draft.cookieBrowser.toUpperCase()}`
+                : hasXCookie
+                ? t.settings.installed
+                : t.settings.missing}
             </span>
           </div>
-          <p className="text-xs text-muted leading-relaxed">{t.settings.cookieAbeNote}</p>
 
-          <div className="space-y-2 text-xs">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={draft.cookieMode === "file"}
-                onChange={() => setDraft({ ...draft, cookieMode: "file" })}
-                className="accent-primary"
-              />
-              <span>{t.settings.cookieModeFile}</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={draft.cookieMode === "browser"}
-                onChange={() => setDraft({ ...draft, cookieMode: "browser" })}
-                className="accent-primary"
-              />
-              <span>{t.settings.cookieModeBrowser}</span>
-              <select
-                value={draft.cookieBrowser}
-                onChange={(e) =>
-                  setDraft({ ...draft, cookieBrowser: e.target.value as "firefox" | "chrome" | "edge" })
-                }
-                className="ml-auto px-2 py-1 rounded bg-bg border border-border text-xs"
-              >
-                <option value="firefox">Firefox (Recommended)</option>
-                <option value="chrome">Chrome</option>
-                <option value="edge">Microsoft Edge</option>
-              </select>
-            </label>
-          </div>
-
-          {/* Drag-and-Drop Cookies.txt Dropzone */}
-          <label
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragActive(true);
-            }}
-            onDragLeave={() => setDragActive(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragActive(false);
-              const file = e.dataTransfer.files?.[0] || null;
-              handleFileInputCookies(file);
-            }}
-            className={`mt-1 flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-xl border border-dashed text-xs cursor-pointer transition ${
-              dragActive
-                ? "border-primary bg-primary/10 text-primary"
-                : "border-border bg-bg/60 text-muted hover:border-primary hover:text-fg"
-            }`}
-          >
-            <Upload className="w-4 h-4 text-primary" />
-            <span>{t.settings.importCookiesBtn}</span>
-            <input
-              type="file"
-              accept=".txt"
-              className="hidden"
-              onChange={(e) => handleFileInputCookies(e.target.files?.[0] || null)}
-            />
-          </label>
-
-          <div className="pt-2 border-t border-border space-y-2">
-            <div className="text-xs font-medium">{t.settings.xTokenTitle}</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input
-                type="password"
-                value={authToken}
-                onChange={(e) => setAuthToken(e.target.value)}
-                placeholder="auth_token"
-                className="px-2.5 py-1.5 rounded-lg bg-bg border border-border font-mono text-xs"
-              />
-              <input
-                type="password"
-                value={ct0}
-                onChange={(e) => setCt0(e.target.value)}
-                placeholder="ct0"
-                className="px-2.5 py-1.5 rounded-lg bg-bg border border-border font-mono text-xs"
-              />
-            </div>
+          {/* 3-Tab Switcher */}
+          <div className="inline-flex w-full rounded-lg bg-bg p-1 border border-border text-xs">
             <button
-              onClick={async () => {
-                try {
-                  await api.saveXTokens(authToken, ct0);
-                  setAuthToken("");
-                  setCt0("");
-                  await onRefreshBootstrap();
-                  onNotify("X auth_token + ct0 saved (DPAPI)");
-                } catch (e) {
-                  onNotify(String(e));
-                }
-              }}
-              className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-xs font-medium cursor-pointer"
+              onClick={() => handleSelectCookieTab("browser")}
+              className={`flex-1 py-1.5 px-2 rounded-md cursor-pointer transition ${
+                cookieTab === "browser"
+                  ? "bg-primary text-primary-fg font-semibold"
+                  : "text-muted hover:text-fg"
+              }`}
             >
-              {t.settings.saveTokens}
+              {t.settings.cookieTabBrowser}
+            </button>
+            <button
+              onClick={() => handleSelectCookieTab("file")}
+              className={`flex-1 py-1.5 px-2 rounded-md cursor-pointer transition ${
+                cookieTab === "file"
+                  ? "bg-primary text-primary-fg font-semibold"
+                  : "text-muted hover:text-fg"
+              }`}
+            >
+              {t.settings.cookieTabFile}
+            </button>
+            <button
+              onClick={() => handleSelectCookieTab("token")}
+              className={`flex-1 py-1.5 px-2 rounded-md cursor-pointer transition ${
+                cookieTab === "token"
+                  ? "bg-primary text-primary-fg font-semibold"
+                  : "text-muted hover:text-fg"
+              }`}
+            >
+              {t.settings.cookieTabToken}
             </button>
           </div>
+
+          {cookieTab === "browser" && (
+            <div className="space-y-3 text-xs">
+              <p className="text-muted leading-relaxed">{t.settings.cookieAbeNote}</p>
+              <div className="flex items-center gap-2">
+                <span className="text-muted shrink-0">{t.settings.cookieModeBrowser}:</span>
+                <select
+                  value={draft.cookieBrowser}
+                  onChange={(e) =>
+                    persistPatch({
+                      cookieMode: "browser",
+                      cookieBrowser: e.target.value as "firefox" | "chrome" | "edge",
+                    })
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
+                >
+                  <option value="firefox">Firefox (Recommended)</option>
+                  <option value="chrome">Google Chrome</option>
+                  <option value="edge">Microsoft Edge</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={handleLaunchBrowserLogin}
+                  className="px-3 py-2 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{t.settings.launchBrowserLogin}</span>
+                </button>
+                <button
+                  onClick={handleTestBrowserCookie}
+                  disabled={testingCookie}
+                  className="px-3 py-2 rounded-lg bg-secondary border border-border hover:border-primary font-medium disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingCookie ? "animate-spin" : ""}`} />
+                  <span>{testingCookie ? t.settings.testingCookie : t.settings.testBrowserCookie}</span>
+                </button>
+              </div>
+              {cookieTestResult && (
+                <div
+                  className={`p-2.5 rounded-lg border text-xs space-y-1.5 ${
+                    cookieTestResult.ok
+                      ? "bg-success/10 border-success/40 text-success"
+                      : "bg-warning/10 border-warning/40 text-warning"
+                  }`}
+                >
+                  <div className="flex items-start gap-1.5">
+                    {cookieTestResult.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span className="leading-relaxed">{cookieTestResult.msg}</span>
+                  </div>
+                  {!cookieTestResult.ok && (
+                    <button
+                      onClick={() => handleSelectCookieTab("token")}
+                      className="underline font-medium cursor-pointer"
+                    >
+                      {t.settings.switchToFileOrToken} →
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {cookieTab === "file" && (
+            <div className="space-y-2.5 text-xs">
+              <p className="text-muted leading-relaxed">{t.settings.cookieAbeNote}</p>
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  const file = e.dataTransfer.files?.[0] || null;
+                  handleFileInputCookies(file);
+                }}
+                className={`flex flex-col items-center justify-center gap-1.5 p-5 rounded-xl border border-dashed text-xs cursor-pointer transition ${
+                  dragActive
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-bg/60 text-muted hover:border-primary hover:text-fg"
+                }`}
+              >
+                <Upload className="w-5 h-5 text-primary" />
+                <span>{t.settings.importCookiesBtn}</span>
+                <input
+                  type="file"
+                  accept=".txt"
+                  className="hidden"
+                  onChange={(e) => handleFileInputCookies(e.target.files?.[0] || null)}
+                />
+              </label>
+            </div>
+          )}
+
+          {cookieTab === "token" && (
+            <div className="space-y-2.5 text-xs">
+              <div className="text-muted flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>{t.settings.xTokenTitle}</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  value={authToken}
+                  onChange={(e) => setAuthToken(e.target.value)}
+                  placeholder="auth_token"
+                  className="px-2.5 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
+                />
+                <input
+                  type="password"
+                  value={ct0}
+                  onChange={(e) => setCt0(e.target.value)}
+                  placeholder="ct0"
+                  className="px-2.5 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
+                />
+              </div>
+              <button
+                onClick={async () => {
+                  try {
+                    await api.saveXTokens(authToken, ct0);
+                    setAuthToken("");
+                    setCt0("");
+                    if (draft.cookieMode !== "file") {
+                      await persistPatch({ cookieMode: "file" });
+                    }
+                    await onRefreshBootstrap();
+                    onNotify("X auth_token + ct0 saved (DPAPI)");
+                  } catch (e) {
+                    onNotify(String(e));
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer"
+              >
+                {t.settings.saveTokens}
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Telegram API Credentials */}
+        {/* Telegram API Credentials (Optional) & Network Proxy */}
         <div className="bg-card border border-border rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="font-semibold text-sm">{t.settings.tgCredTitle}</h3>
@@ -239,7 +458,7 @@ export function SettingsPage({
               className={`px-2 py-0.5 rounded-full text-xs font-medium ${
                 settings.tgApiId && hasTgApiHash
                   ? "bg-success/15 text-success"
-                  : "bg-warning/15 text-warning"
+                  : "bg-secondary text-muted"
               }`}
             >
               {settings.tgApiId && hasTgApiHash ? t.settings.installed : t.settings.missing}
@@ -291,6 +510,9 @@ export function SettingsPage({
                 onClick={async () => {
                   try {
                     const ms = await api.testProxy(draft.proxyUrl);
+                    if (draft.proxyUrl !== settings.proxyUrl) {
+                      await onSaveSettings(draft);
+                    }
                     onNotify(`OK · ${ms}ms`);
                   } catch (e) {
                     onNotify(String(e));
@@ -305,9 +527,125 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Row 2: Storage, Naming, Language, Theme & Tray */}
+      {/* Row 1.5: Telegram Guest Fallback Proxy / Parser Websites */}
+      <div className="bg-card border border-border rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-semibold text-sm flex items-center gap-2">
+              <Globe className="w-4 h-4 text-primary" />
+              <span>{t.settings.tgProxyTitle}</span>
+            </h3>
+            <p className="text-xs text-muted mt-0.5 leading-relaxed">{t.settings.tgProxyNote}</p>
+          </div>
+          <button
+            onClick={handleResetTgProxies}
+            className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-xs cursor-pointer flex items-center gap-1 shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{t.settings.tgProxyReset}</span>
+          </button>
+        </div>
+
+        <div className="space-y-2 text-xs">
+          {proxySites.map((site, idx) => (
+            <div
+              key={`${site.name}-${idx}`}
+              className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-bg border border-border"
+            >
+              <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={site.enabled}
+                  onChange={() => handleToggleTgProxy(idx)}
+                  className="accent-primary shrink-0"
+                />
+                <span className="font-medium shrink-0">{site.name}</span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] bg-secondary border border-border text-muted shrink-0">
+                  {site.kind === "mirror" ? t.settings.tgProxyKindMirror : t.settings.tgProxyKindWeb}
+                </span>
+                <span className="font-mono text-[11px] text-muted truncate">{site.urlTemplate}</span>
+              </label>
+              <button
+                onClick={() => handleDeleteTgProxy(idx)}
+                className="p-1.5 rounded bg-secondary border border-border hover:border-error text-muted hover:text-error cursor-pointer shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1 text-xs">
+          <input
+            value={newProxyName}
+            onChange={(e) => setNewProxyName(e.target.value)}
+            placeholder={t.settings.tgProxyNamePh}
+            className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
+          />
+          <input
+            value={newProxyUrl}
+            onChange={(e) => setNewProxyUrl(e.target.value)}
+            placeholder={t.settings.tgProxyUrlPh}
+            className="sm:col-span-5 px-2.5 py-1.5 rounded-lg bg-bg border border-border font-mono text-xs"
+          />
+          <select
+            value={newProxyKind}
+            onChange={(e) => setNewProxyKind(e.target.value as "web" | "mirror")}
+            className="sm:col-span-2 px-2 py-1.5 rounded-lg bg-bg border border-border text-xs"
+          >
+            <option value="web">{t.settings.tgProxyKindWeb}</option>
+            <option value="mirror">{t.settings.tgProxyKindMirror}</option>
+          </select>
+          <button
+            onClick={handleAddTgProxy}
+            className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer flex items-center justify-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{t.settings.tgProxyAdd}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Storage, Portable Config Dir, Naming, Language, Theme & Tray */}
       <div className="bg-card border border-border rounded-xl p-4 space-y-4">
         <h3 className="font-semibold text-sm">{t.settings.storageTitle}</h3>
+
+        {/* Local Config Directory (Portable-aware with one-click migrate) */}
+        <div className="p-3 rounded-lg bg-bg border border-border space-y-1.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FolderCog className="w-4 h-4 text-primary shrink-0" />
+              <span className="font-medium">{t.settings.configDir}</span>
+              {isPortable && (
+                <span className="px-1.5 py-0.5 rounded bg-primary/15 text-primary text-[10px] font-semibold">
+                  {t.portableBadge}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => dataDir && api.openLocalFile(dataDir).catch((e) => onNotify(String(e)))}
+                className="px-2.5 py-1 rounded-md bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>{t.settings.openConfigDir}</span>
+              </button>
+              {isPortable && (
+                <button
+                  onClick={handleChangePortableConfigDir}
+                  className="px-2.5 py-1 rounded-md bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer"
+                >
+                  {t.settings.changeConfigDir}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="font-mono text-[11px] text-muted break-all">{dataDir || "—"}</div>
+          {isPortable && (
+            <div className="text-[11px] text-muted">{t.settings.configDirPortableHint}</div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div className="space-y-1">
             <label className="text-muted">{t.settings.downloadDir}</label>
@@ -344,7 +682,7 @@ export function SettingsPage({
             <label className="block text-muted mb-1">{t.settings.language}</label>
             <select
               value={draft.language}
-              onChange={(e) => setDraft({ ...draft, language: e.target.value as Lang })}
+              onChange={(e) => persistPatch({ language: e.target.value as Lang })}
               className="w-full px-2.5 py-2 rounded-lg bg-bg border border-border text-xs"
             >
               <option value="zh">简体中文</option>
@@ -355,7 +693,7 @@ export function SettingsPage({
             <label className="block text-muted mb-1">{t.settings.theme}</label>
             <select
               value={draft.theme}
-              onChange={(e) => setDraft({ ...draft, theme: e.target.value as ThemeMode })}
+              onChange={(e) => persistPatch({ theme: e.target.value as ThemeMode })}
               className="w-full px-2.5 py-2 rounded-lg bg-bg border border-border text-xs"
             >
               <option value="system">{t.settings.themeSystem}</option>
@@ -466,7 +804,7 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Row 3: External Engine Manager (All 3 engines auto-installable!) */}
+      {/* Row 3: External Engine Manager */}
       <div className="bg-card border border-border rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -560,6 +898,25 @@ export function SettingsPage({
           <span>Export Log</span>
         </button>
       </div>
+
+      {/* Sticky Unsaved Changes Bar */}
+      {hasUnsavedChanges && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-card border border-primary rounded-xl px-4 py-2.5 shadow-xl flex items-center gap-3 text-xs">
+          <span className="font-medium text-fg">{t.settings.unsavedHint}</span>
+          <button
+            onClick={() => setDraft(settings)}
+            className="px-2.5 py-1 rounded-md bg-secondary border border-border hover:border-primary cursor-pointer"
+          >
+            {t.settings.discardChanges}
+          </button>
+          <button
+            onClick={() => onSaveSettings(draft)}
+            className="px-3 py-1 rounded-md bg-primary text-primary-fg font-semibold hover:opacity-90 cursor-pointer"
+          >
+            {t.settings.saveAll}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

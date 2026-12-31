@@ -1,6 +1,6 @@
-# Contributing to MediaVault
+# Contributing to MediaDownload
 
-Thank you for considering contributing to **MediaVault**!
+Thank you for considering contributing to **MediaDownload**!
 
 ## Ground Rules & Compliance
 
@@ -14,7 +14,7 @@ Before opening an issue or pull request, please keep the following principles in
 
 When filing a bug report on [GitHub Issues](https://github.com/victorjiax/media-download/issues):
 - Use **Settings → Export Sanitized Diagnostic Log** (which automatically redacts cookies, tokens, proxy passwords, and phone numbers) and attach relevant excerpts.
-- Specify your Windows version (e.g., Windows 11 24H2), MediaVault build type (Installer / Portable Light / Full Offline), and engine versions.
+- Specify your Windows version (e.g., Windows 11 24H2), MediaDownload build type (Installer / Portable Light / Full Offline), and engine versions.
 
 ## Development Checks
 

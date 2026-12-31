@@ -1,16 +1,19 @@
-use crate::config::{load_secret_file, save_secret_file, AppPaths, AppSettings};
+use crate::config::{load_secret_file, migrate_portable_config_dir, save_secret_file, AppPaths, AppSettings};
 use crate::db::{Database, DownloadTaskRecord, SubscriptionRecord, XCreatorHistory, XMediaItem};
 use crate::engines::{check_all_engines, download_managed_engine, EngineStatusReport};
 use crate::proxy_media::build_http_client;
 use crate::scheduler::{DownloadScheduler, EnqueueTaskRequest};
-use crate::tg_adapter::{inspect_guest_telegram_link, GuestPreviewResult, TgSidecar};
+use crate::tg_adapter::{
+    inspect_guest_telegram_inputs, inspect_guest_telegram_link, GuestInspectResult, GuestPreviewResult, TgSidecar,
+};
 use crate::utils::{build_x_netscape_cookies, scrub_sensitive_logs};
 use crate::web_adapter::{inspect_web_stream, WebInspectRequest, WebInspectResult};
-use crate::x_adapter::{fetch_x_creator_media, XFetchRequest, XFetchResult};
+use crate::x_adapter::{fetch_x_creator_media, probe_browser_cookies, XFetchRequest, XFetchResult};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
@@ -25,6 +28,7 @@ pub struct AppState {
     pub clipboard_enabled: Arc<AtomicBool>,
     pub runtime_logs: Mutex<Vec<String>>,
     pub x_fetch_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub web_inspect_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl AppState {
@@ -120,6 +124,200 @@ pub fn save_tg_api_credentials(state: State<'_, AppState>, api_id: i32, api_hash
     *state.settings.lock().unwrap() = s;
     state.log_line("Saved Telegram API credentials securely");
     Ok(())
+}
+
+/// Launches the exact browser chosen by the user (`firefox`, `chrome`, `edge`) directly to the login URL.
+#[tauri::command]
+pub fn launch_browser_login(state: State<'_, AppState>, browser: String, url: String) -> Result<String, String> {
+    let target = url.trim();
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return Err("Only http/https URLs are allowed".to_string());
+    }
+    let b = browser.trim().to_lowercase();
+    state.log_line(&format!("Launching browser ({}) -> {}", b, target));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let candidates: Vec<&str> = match b.as_str() {
+            "firefox" => vec![
+                r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+                "firefox",
+            ],
+            "chrome" => vec![
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                "chrome",
+            ],
+            "edge" => vec![
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                "msedge",
+            ],
+            _ => vec![],
+        };
+
+        for exe in candidates {
+            let p = PathBuf::from(exe);
+            if p.is_absolute() && !p.exists() {
+                continue;
+            }
+            if std::process::Command::new(exe)
+                .arg(target)
+                .creation_flags(0x08000000)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(format!("Launched {}", b));
+            }
+        }
+        // Fallback: open via Windows default browser
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        return Ok("Opened in default Windows browser".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_name = match b.as_str() {
+            "firefox" => "Firefox",
+            "chrome" => "Google Chrome",
+            "edge" => "Microsoft Edge",
+            _ => "",
+        };
+        if !app_name.is_empty()
+            && std::process::Command::new("open")
+                .args(["-a", app_name, target])
+                .spawn()
+                .is_ok()
+        {
+            return Ok(format!("Launched {}", app_name));
+        }
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        return Ok("Opened in default browser".to_string());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let bin = match b.as_str() {
+            "firefox" => "firefox",
+            "chrome" => "google-chrome",
+            "edge" => "microsoft-edge",
+            _ => "xdg-open",
+        };
+        if std::process::Command::new(bin).arg(target).spawn().is_ok() {
+            return Ok(format!("Launched {}", bin));
+        }
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        Ok("Opened in default browser".to_string())
+    }
+}
+
+/// Immediately tests whether `gallery-dl --cookies-from-browser <browser>` can read X cookies cleanly.
+#[tauri::command]
+pub async fn test_browser_cookies(state: State<'_, AppState>, browser: String) -> Result<String, String> {
+    let settings = state.current_settings();
+    state.log_line(&format!("Testing browser cookie extraction: {}", browser));
+    probe_browser_cookies(&browser, &settings, &state.paths.engines_dir).await
+}
+
+/// Updates portable local config directory (`config_dir=` inside `portable.flag`) and migrates files cleanly.
+#[tauri::command]
+pub fn update_portable_config_dir(state: State<'_, AppState>, new_dir: String) -> Result<String, String> {
+    let target = PathBuf::from(new_dir.trim());
+    let migrated = migrate_portable_config_dir(&state.paths, &target)?;
+    state.log_line(&format!("Migrated portable config directory to: {}", migrated));
+    Ok(migrated)
+}
+
+/// Opens a local file or directory using the OS shell (bypasses Tauri opener path-scope limits for user-chosen dirs).
+#[tauri::command]
+pub fn open_local_file(path: String) -> Result<(), String> {
+    let p = PathBuf::from(path.trim());
+    if !p.exists() {
+        return Err(format!("Path does not exist: {}", path));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &p.to_string_lossy()])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("Failed to open path: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Failed to open path: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Failed to open path: {}", e))?;
+        Ok(())
+    }
+}
+
+/// Reveals a local file inside Windows Explorer (`/select,`) or opens its parent folder on Unix.
+#[tauri::command]
+pub fn reveal_local_file(path: String) -> Result<(), String> {
+    let p = PathBuf::from(path.trim());
+    if !p.exists() {
+        if let Some(parent) = p.parent() {
+            if parent.exists() {
+                return open_local_file(parent.to_string_lossy().to_string());
+            }
+        }
+        return Err(format!("File does not exist: {}", path));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", p.to_string_lossy()))
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &p.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+        };
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {}", e))?;
+        Ok(())
+    }
 }
 
 // ---- Engine Manager & Network ----
@@ -226,7 +424,37 @@ pub fn clear_x_media_cache(state: State<'_, AppState>, handle: Option<String>) -
 pub async fn inspect_web_url(state: State<'_, AppState>, req: WebInspectRequest) -> Result<WebInspectResult, String> {
     let settings = state.current_settings();
     state.log_line(&format!("Inspecting web stream URL: {}", req.url));
-    inspect_web_stream(&req, &settings, &state.paths.engines_dir, &state.paths.runtime_cookie_path).await
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = state.web_inspect_cancel.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            let _ = prev.send(());
+        }
+        *guard = Some(tx);
+    }
+    let res = inspect_web_stream(
+        &req,
+        &settings,
+        &state.paths.engines_dir,
+        &state.paths.runtime_cookie_path,
+        Some(rx),
+    )
+    .await;
+    if let Ok(mut guard) = state.web_inspect_cancel.lock() {
+        *guard = None;
+    }
+    res
+}
+
+#[tauri::command]
+pub fn cancel_web_inspect(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.web_inspect_cancel.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+            state.log_line("Canceled active web stream inspection");
+        }
+    }
+    Ok(())
 }
 
 // ---- Telegram Commands (MTProto Sidecar + Guest Fallback) ----
@@ -355,6 +583,13 @@ pub async fn tg_resolve_links(
 pub async fn tg_guest_preview(state: State<'_, AppState>, url: String) -> Result<GuestPreviewResult, String> {
     let settings = state.current_settings();
     inspect_guest_telegram_link(&url, &settings.proxy_url).await
+}
+
+#[tauri::command]
+pub async fn tg_guest_inspect(state: State<'_, AppState>, inputs: Vec<String>) -> Result<GuestInspectResult, String> {
+    let settings = state.current_settings();
+    state.log_line(&format!("Inspecting {} Telegram link(s) in guest mode", inputs.len()));
+    inspect_guest_telegram_inputs(&inputs, &settings.proxy_url, &settings.tg_guest_proxies).await
 }
 
 // ---- Download Queue Commands ----
@@ -655,6 +890,7 @@ pub async fn sync_subscription(
             &settings,
             &state.paths.engines_dir,
             &state.paths.runtime_cookie_path,
+            None,
         )
         .await?;
 
@@ -772,16 +1008,18 @@ pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, Strin
         .map(|l| l.join("\n"))
         .unwrap_or_default();
     let report = format!(
-        "=== MediaVault Sanitized Diagnostic Log ===\n\
-         Version: 1.0.0\n\
+        "=== MediaDownload Sanitized Diagnostic Log ===\n\
+         Version: 1.1.0\n\
          OS: {}\n\
          Portable: {}\n\
+         Config Dir: {}\n\
          Cookie Mode: {}\n\
          Proxy Configured: {}\n\
          --- Runtime Logs ---\n\
          {}\n",
         std::env::consts::OS,
         state.paths.is_portable,
+        state.paths.data_dir.to_string_lossy(),
         settings.cookie_mode,
         !settings.proxy_url.is_empty(),
         raw_logs
@@ -790,7 +1028,7 @@ pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, Strin
     let out_file = state
         .paths
         .logs_dir
-        .join(format!("mediavault-diag-{}.log", Utc::now().format("%Y%m%d-%H%M%S")));
+        .join(format!("mediadownload-diag-{}.log", Utc::now().format("%Y%m%d-%H%M%S")));
     fs::write(&out_file, &scrubbed).map_err(|e| e.to_string())?;
     Ok(out_file.to_string_lossy().to_string())
 }

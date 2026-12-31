@@ -7,6 +7,7 @@ import type {
   DownloadTaskRecord,
   EngineStatusReport,
   EnqueueTaskRequest,
+  GuestInspectResult,
   GuestPreviewResult,
   SubscriptionRecord,
   TgDialogItem,
@@ -22,7 +23,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Routes remote X/Web thumbnail URLs through the Rust mvproxy custom protocol so in-app proxies always apply.
+/** Routes remote X/Web/TG thumbnail URLs through the Rust mvproxy custom protocol so system/in-app proxies always apply.
  *  Uses `http://mvproxy.localhost` on Windows WebView2 and `mvproxy://localhost` on macOS/Linux WKWebView. */
 function mvProxyBase(): string {
   const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
@@ -88,6 +89,13 @@ export const api = {
   saveXTokens: (authToken: string, ct0: string) => invoke<void>("save_x_tokens", { authToken, ct0 }),
   saveTgApiCredentials: (apiId: number, apiHash: string) =>
     invoke<void>("save_tg_api_credentials", { apiId, apiHash }),
+  launchBrowserLogin: (browser: string, url: string) =>
+    invoke<string>("launch_browser_login", { browser, url }),
+  testBrowserCookies: (browser: string) => invoke<string>("test_browser_cookies", { browser }),
+  updatePortableConfigDir: (newDir: string) =>
+    invoke<string>("update_portable_config_dir", { newDir }),
+  openLocalFile: (path: string) => invoke<void>("open_local_file", { path }),
+  revealLocalFile: (path: string) => invoke<void>("reveal_local_file", { path }),
 
   getEngineStatus: () => invoke<EngineStatusReport>("get_engine_status"),
   installEngine: (engineName: string) => invoke<string>("install_engine", { engineName }),
@@ -115,6 +123,7 @@ export const api = {
     userAgent?: string;
     customHeaders?: Record<string, string>;
   }) => invoke<WebInspectResult>("inspect_web_url", { req }),
+  cancelWebInspect: () => invoke<void>("cancel_web_inspect"),
 
   tgAuthStatus: () => invoke<TgUserInfo>("tg_auth_status"),
   tgStartQrLogin: () => invoke<unknown>("tg_start_qr_login"),
@@ -136,6 +145,7 @@ export const api = {
   tgResolveLinks: (links: string[], expandAlbums: boolean) =>
     invoke<TgMediaMessage[]>("tg_resolve_links", { links, expandAlbums }),
   tgGuestPreview: (url: string) => invoke<GuestPreviewResult>("tg_guest_preview", { url }),
+  tgGuestInspect: (inputs: string[]) => invoke<GuestInspectResult>("tg_guest_inspect", { inputs }),
 
   enqueueDownloads: (requests: EnqueueTaskRequest[]) =>
     invoke<DownloadTaskRecord[]>("enqueue_downloads", { requests }),

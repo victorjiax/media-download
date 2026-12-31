@@ -3,6 +3,42 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Fallback proxy/parser site for guest (unauthenticated) Telegram link downloads.
+/// - `kind == "mirror"`: a `t.me`-compatible reverse proxy base (app auto-retries inside app).
+/// - `kind == "web"`: an external online Telegram downloader website (auto-copies link & opens in browser).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TgProxySite {
+    pub name: String,
+    pub url_template: String,
+    pub kind: String, // "mirror" | "web"
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_tg_guest_proxies() -> Vec<TgProxySite> {
+    vec![
+        TgProxySite {
+            name: "Telegram Web Preview (t.me/s)".to_string(),
+            url_template: "https://t.me/s/{channel}/{id}".to_string(),
+            kind: "mirror".to_string(),
+            enabled: true,
+        },
+        TgProxySite {
+            name: "TelegramDownloader".to_string(),
+            url_template: "https://telegramdownloader.net/".to_string(),
+            kind: "web".to_string(),
+            enabled: true,
+        },
+        TgProxySite {
+            name: "DownloadVideos365 (TG)".to_string(),
+            url_template: "https://www.downloadvideos365.com/en/Telegram".to_string(),
+            kind: "web".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -29,6 +65,8 @@ pub struct AppSettings {
     pub cookie_mode: String,    // "file" | "browser"
     pub cookie_browser: String, // "firefox" | "chrome" | "edge"
     pub tg_api_id: Option<i32>,
+    #[serde(default = "default_tg_guest_proxies")]
+    pub tg_guest_proxies: Vec<TgProxySite>,
     pub custom_ytdlp_path: String,
     pub custom_gallerydl_path: String,
     pub custom_ffmpeg_path: String,
@@ -43,10 +81,15 @@ fn default_power_none() -> String {
 }
 
 impl AppSettings {
-    pub fn default_for_dir(data_dir: &Path) -> Self {
-        let default_dl = dirs::download_dir()
-            .unwrap_or_else(|| data_dir.to_path_buf())
-            .join("MediaVault");
+    pub fn default_for_paths(paths: &AppPaths) -> Self {
+        let default_dl = if paths.is_portable {
+            paths.exe_dir.join("downloads")
+        } else {
+            dirs::download_dir()
+                .unwrap_or_else(|| paths.data_dir.clone())
+                .join("MediaDownload")
+        };
+        let _ = fs::create_dir_all(&default_dl);
         Self {
             download_dir: default_dl.to_string_lossy().to_string(),
             naming_template: "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}".to_string(),
@@ -68,6 +111,7 @@ impl AppSettings {
             cookie_mode: "file".to_string(),
             cookie_browser: "firefox".to_string(),
             tg_api_id: None,
+            tg_guest_proxies: default_tg_guest_proxies(),
             custom_ytdlp_path: String::new(),
             custom_gallerydl_path: String::new(),
             custom_ffmpeg_path: String::new(),
@@ -75,11 +119,15 @@ impl AppSettings {
     }
 }
 
-/// Resolves application data directory.
-/// If `portable.flag` exists next to the executable (Portable Zip release), all data,
-/// SQLite DB, encrypted secrets, logs, and engines stay inside `./data/`.
+/// Resolves application data/config directory.
+/// When `portable.flag` exists next to the executable:
+/// - Defaults to `<exe_dir>/config` (or custom `config_dir=...` inside `portable.flag`).
+/// - Default download directory is `<exe_dir>/downloads`.
+/// - Seamlessly migrates legacy `./data` / `mediavault.db` if upgrading from v1.0.0.
 pub struct AppPaths {
     pub is_portable: bool,
+    pub exe_dir: PathBuf,
+    pub portable_flag_path: PathBuf,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub engines_dir: PathBuf,
@@ -90,6 +138,62 @@ pub struct AppPaths {
     pub runtime_cookie_path: PathBuf,
 }
 
+/// Parses optional `config_dir=<path>` from `portable.flag` content.
+pub fn parse_portable_config_dir(flag_content: &str, exe_dir: &Path) -> PathBuf {
+    for line in flag_content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config_dir=") {
+            let val = rest.trim().trim_matches('"');
+            if !val.is_empty() {
+                let p = PathBuf::from(val);
+                return if p.is_absolute() { p } else { exe_dir.join(p) };
+            }
+        }
+    }
+    exe_dir.join("config")
+}
+
+/// Updates `config_dir=` inside `portable.flag` and copies current config/DB/secrets/engines to the new directory.
+pub fn migrate_portable_config_dir(paths: &AppPaths, new_dir: &Path) -> Result<String, String> {
+    if !paths.is_portable {
+        return Err("Custom local config directory is only available in Portable mode.".to_string());
+    }
+    if new_dir.as_os_str().is_empty() {
+        return Err("Target config directory cannot be empty".to_string());
+    }
+    if new_dir == paths.data_dir {
+        return Ok(new_dir.to_string_lossy().to_string());
+    }
+    fs::create_dir_all(new_dir).map_err(|e| format!("Failed to create directory: {}", e))?;
+
+    // Copy core subdirectories and SQLite DB without overwriting newer files if target already populated
+    copy_dir_recursive(&paths.data_dir, new_dir)?;
+
+    let flag_body = format!("portable=true\nconfig_dir={}\n", new_dir.to_string_lossy());
+    fs::write(&paths.portable_flag_path, flag_body)
+        .map_err(|e| format!("Failed to update portable.flag: {}", e))?;
+
+    Ok(new_dir.to_string_lossy().to_string())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_file() {
+            let _ = fs::copy(entry.path(), dst_path);
+        }
+    }
+    Ok(())
+}
+
 impl AppPaths {
     pub fn resolve() -> Result<Self, String> {
         let exe_dir = std::env::current_exe()
@@ -97,13 +201,29 @@ impl AppPaths {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let is_portable = exe_dir.join("portable.flag").exists();
+        let portable_flag_path = exe_dir.join("portable.flag");
+        let is_portable = portable_flag_path.exists();
+
         let data_dir = if is_portable {
-            exe_dir.join("data")
+            let flag_text = fs::read_to_string(&portable_flag_path).unwrap_or_default();
+            let resolved = parse_portable_config_dir(&flag_text, &exe_dir);
+            // Upgrade compatibility: if legacy `./data` exists and default `./config` does not, reuse/migrate cleanly
+            let legacy_data = exe_dir.join("data");
+            if resolved == exe_dir.join("config") && !resolved.exists() && legacy_data.exists() {
+                let _ = copy_dir_recursive(&legacy_data, &resolved);
+            }
+            resolved
         } else {
-            dirs::data_dir()
+            let new_dir = dirs::data_dir()
                 .unwrap_or_else(|| exe_dir.clone())
-                .join("MediaVault")
+                .join("MediaDownload");
+            let legacy_dir = dirs::data_dir()
+                .unwrap_or_else(|| exe_dir.clone())
+                .join("MediaVault");
+            if !new_dir.exists() && legacy_dir.exists() {
+                let _ = copy_dir_recursive(&legacy_dir, &new_dir);
+            }
+            new_dir
         };
 
         let engines_dir = data_dir.join("engines");
@@ -115,9 +235,18 @@ impl AppPaths {
             fs::create_dir_all(dir).map_err(|e| format!("Failed to create dir {:?}: {}", dir, e))?;
         }
 
+        // Seamless DB rename compatibility (mediavault.db -> mediadownload.db)
+        let db_path = data_dir.join("mediadownload.db");
+        let legacy_db = data_dir.join("mediavault.db");
+        if !db_path.exists() && legacy_db.exists() {
+            let _ = fs::copy(&legacy_db, &db_path);
+        }
+
         Ok(Self {
             is_portable,
-            db_path: data_dir.join("mediavault.db"),
+            exe_dir,
+            portable_flag_path,
+            db_path,
             tg_session_path: secrets_dir.join("tg.session"),
             runtime_cookie_path: secrets_dir.join("cookies.runtime.txt"),
             data_dir,
@@ -240,4 +369,23 @@ pub fn load_secret_file(secrets_dir: &Path, name: &str) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let bytes = unprotect_secret(raw.trim()).ok()?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_portable_config_dir() {
+        let base = PathBuf::from("/portable/app");
+        assert_eq!(parse_portable_config_dir("portable=true\n", &base), base.join("config"));
+        assert_eq!(
+            parse_portable_config_dir("portable=true\nconfig_dir=my_cfg\n", &base),
+            base.join("my_cfg")
+        );
+        assert_eq!(
+            parse_portable_config_dir("portable=true\nconfig_dir=/custom/dir\n", &base),
+            PathBuf::from("/custom/dir")
+        );
+    }
 }

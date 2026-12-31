@@ -98,8 +98,13 @@ pub async fn fetch_thumbnail_cached(
         .map_err(|_| "thumbnail semaphore closed".to_string())?;
 
     let client = build_http_client(proxy_url)?;
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if url.contains("twimg.com") {
+        req = req.header("Referer", "https://x.com/");
+    } else if url.contains("telesco.pe") || url.contains("cdn-telegram.org") {
+        req = req.header("Referer", "https://t.me/");
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("thumbnail request failed: {}", e))?;

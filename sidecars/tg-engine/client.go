@@ -24,7 +24,7 @@ import (
 )
 
 // AuthConfig holds user-supplied Telegram API credentials and proxy configuration.
-// Note: MediaVault open-source releases never hardcode developer API credentials.
+// Note: MediaDownload open-source releases never hardcode developer API credentials.
 type AuthConfig struct {
 	APIID       int    `json:"api_id"`
 	APIHash     string `json:"api_hash"`
@@ -195,9 +195,9 @@ func (m *TGManager) Connect(cfg AuthConfig) error {
 		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
 		UpdateHandler:  dispatcher,
 		Device: telegram.DeviceConfig{
-			DeviceModel:    "MediaVault Desktop",
+			DeviceModel:    "MediaDownload Desktop",
 			SystemVersion:  "Windows",
-			AppVersion:     "1.0.0",
+			AppVersion:     "1.1.0",
 			SystemLangCode: "en",
 			LangCode:       "en",
 		},

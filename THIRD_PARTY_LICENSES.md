@@ -1,8 +1,8 @@
 # Third-Party Open-Source Licenses
 
-MediaVault's own source code (Rust Tauri host, React TypeScript UI, and the `sidecars/tg-engine` Go sidecar) is licensed under the **MIT License**.
+MediaDownload's own source code (Rust Tauri host, React TypeScript UI, and the `sidecars/tg-engine` Go sidecar) is licensed under the **MIT License**.
 
-MediaVault interacts with or depends on the following open-source projects:
+MediaDownload interacts with or depends on the following open-source projects:
 
 | Component | Usage Mode | License | Upstream Repository |
 | :--- | :--- | :--- | :--- |

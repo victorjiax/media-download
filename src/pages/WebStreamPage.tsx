@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronUp, Download, Globe, Music, Radio, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, ChevronUp, Download, Globe, Music, Radio, SlidersHorizontal, Square } from "lucide-react";
 import type { Dict } from "../i18n";
 import { api, proxyThumbUrl } from "../lib/api";
 import type { EnqueueTaskRequest, WebInspectResult } from "../types";
@@ -160,6 +160,15 @@ export function WebStreamPage({
           >
             {loading ? t.web.inspecting : t.web.inspect}
           </button>
+          {loading && (
+            <button
+              onClick={() => api.cancelWebInspect().catch(() => {})}
+              className="px-3 py-2 rounded-lg bg-error/15 border border-error/40 text-error text-xs font-medium hover:bg-error/25 cursor-pointer flex items-center gap-1 shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>{t.web.cancelInspect}</span>
+            </button>
+          )}
           <button
             onClick={() => setShowBatch((v) => !v)}
             className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer shrink-0 ${

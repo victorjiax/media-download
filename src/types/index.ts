@@ -2,6 +2,13 @@ export type Lang = "zh" | "en";
 export type ThemeMode = "system" | "light" | "dark";
 export type NavPage = "x" | "tg" | "web" | "subs" | "queue" | "vault" | "settings";
 
+export interface TgProxySite {
+  name: string;
+  urlTemplate: string;
+  kind: "mirror" | "web";
+  enabled: boolean;
+}
+
 export interface AppSettings {
   downloadDir: string;
   namingTemplate: string;
@@ -23,6 +30,7 @@ export interface AppSettings {
   cookieMode: "file" | "browser";
   cookieBrowser: "firefox" | "chrome" | "edge";
   tgApiId: number | null;
+  tgGuestProxies: TgProxySite[];
   customYtdlpPath: string;
   customGallerydlPath: string;
   customFfmpegPath: string;
@@ -184,6 +192,32 @@ export interface GuestPreviewResult {
   title: string;
   directVideoUrl?: string | null;
   thumbnailUrl?: string | null;
+}
+
+export interface GuestMediaItem {
+  id: string;
+  channel: string;
+  messageId: string;
+  mediaType: "video" | "photo";
+  title: string;
+  mediaUrl: string;
+  thumbnailUrl: string;
+  ext: string;
+  sourceUrl: string;
+}
+
+export interface GuestFailure {
+  input: string;
+  channel: string;
+  messageId: string;
+  reason: string;
+  isPrivate: boolean;
+  suggestProxySites: boolean;
+}
+
+export interface GuestInspectResult {
+  items: GuestMediaItem[];
+  failures: GuestFailure[];
 }
 
 export interface SubscriptionRecord {

@@ -15,7 +15,6 @@ import {
   Trash2,
   X as XIcon,
 } from "lucide-react";
-import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n";
 import { api, isTauriRuntime, localMediaUrl } from "../lib/api";
 import type { ArchiveEntry } from "../types";
@@ -215,14 +214,14 @@ export function VaultPage({ t, onNotify }: Props) {
                   {item.exists && (
                     <>
                       <button
-                        onClick={() => openPath(item.localPath).catch((e) => onNotify(String(e)))}
+                        onClick={() => api.openLocalFile(item.localPath).catch((e) => onNotify(String(e)))}
                         className="px-2.5 py-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1"
                       >
                         <ExternalLink className="w-3 h-3" />
                         <span>{t.vault.openFile}</span>
                       </button>
                       <button
-                        onClick={() => revealItemInDir(item.localPath).catch((e) => onNotify(String(e)))}
+                        onClick={() => api.revealLocalFile(item.localPath).catch((e) => onNotify(String(e)))}
                         className="px-2.5 py-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1"
                       >
                         <FolderOpen className="w-3 h-3" />
@@ -307,13 +306,13 @@ export function VaultPage({ t, onNotify }: Props) {
                       {item.exists && (
                         <>
                           <button
-                            onClick={() => openPath(item.localPath).catch((e) => onNotify(String(e)))}
+                            onClick={() => api.openLocalFile(item.localPath).catch((e) => onNotify(String(e)))}
                             className="px-2 py-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
                           >
                             {t.vault.openFile}
                           </button>
                           <button
-                            onClick={() => revealItemInDir(item.localPath).catch((e) => onNotify(String(e)))}
+                            onClick={() => api.revealLocalFile(item.localPath).catch((e) => onNotify(String(e)))}
                             className="p-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
                             title={t.queue.openFolder}
                           >
@@ -406,14 +405,14 @@ export function VaultPage({ t, onNotify }: Props) {
               <span className="text-muted font-mono truncate">{previewItem.localPath}</span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
-                  onClick={() => openPath(previewItem.localPath).catch((e) => onNotify(String(e)))}
+                  onClick={() => api.openLocalFile(previewItem.localPath).catch((e) => onNotify(String(e)))}
                   className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>{t.vault.openFile}</span>
                 </button>
                 <button
-                  onClick={() => revealItemInDir(previewItem.localPath).catch((e) => onNotify(String(e)))}
+                  onClick={() => api.revealLocalFile(previewItem.localPath).catch((e) => onNotify(String(e)))}
                   className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer flex items-center gap-1"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />

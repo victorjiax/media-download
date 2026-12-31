@@ -57,6 +57,7 @@ export function XPage({
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(new Set());
+  const [failedAvatars, setFailedAvatars] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<XMediaItem | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearList, setConfirmClearList] = useState(false);
@@ -160,6 +161,8 @@ export function XPage({
   const handleFetch = async () => {
     if (!inputVal.trim()) return;
     setLoading(true);
+    setFailedThumbs(new Set());
+    setFailedAvatars(new Set());
     try {
       const res = await api.fetchXMedia({
         input: inputVal.trim(),
@@ -286,24 +289,63 @@ export function XPage({
     lastClickedIdxRef.current = idx;
   };
 
+  const extractExt = (item: XMediaItem): string => {
+    try {
+      if (item.metadataJson) {
+        const meta = JSON.parse(item.metadataJson);
+        if (typeof meta?.extension === "string" && meta.extension.trim()) {
+          return meta.extension.trim().toLowerCase().replace(/^\./, "");
+        }
+      }
+    } catch {
+      // ignore invalid json
+    }
+    const cleanUrl = item.mediaUrl.split("?")[0];
+    const m = cleanUrl.match(/\.([a-zA-Z0-9]{2,5})$/);
+    if (m) {
+      const ext = m[1].toLowerCase();
+      if (ext === "m3u8") return "mp4";
+      return ext;
+    }
+    return item.mediaType === "image" ? "jpg" : "mp4";
+  };
+
   const enqueueItems = async (itemsToQueue: XMediaItem[]) => {
     if (!itemsToQueue.length) return;
-    const reqs: EnqueueTaskRequest[] = itemsToQueue.map((item) => ({
-      platform: "X",
-      engine: item.mediaType === "image" ? "gallery-dl · orig" : "direct · MP4",
-      title: item.title || `@${item.creatorHandle} #${item.tweetId}`,
-      author: item.creatorHandle,
-      sourceUrl: item.mediaUrl,
-      archiveKey: `X:${item.id}`,
-      mediaId: item.id,
-      ext: item.mediaType === "image" ? "jpg" : "mp4",
-      isLivestream: false,
-      payload: {
-        directMedia: true,
-        isGif: item.mediaType === "gif",
-        caption: item.title,
-      },
-    }));
+    const reqs: EnqueueTaskRequest[] = itemsToQueue.map((item) => {
+      const isYtdlOrHls =
+        item.mediaUrl.startsWith("ytdl:") || item.mediaUrl.toLowerCase().includes(".m3u8");
+      const normalizedUrl = item.mediaUrl.startsWith("ytdl:")
+        ? item.mediaUrl.slice(5)
+        : item.mediaUrl;
+      const ext = extractExt(item);
+      return {
+        platform: "X",
+        engine: isYtdlOrHls
+          ? "yt-dlp + FFmpeg"
+          : item.mediaType === "image"
+          ? `gallery-dl · ${ext.toUpperCase()}`
+          : "direct · MP4",
+        title: item.title || `@${item.creatorHandle} #${item.tweetId}`,
+        author: item.creatorHandle,
+        sourceUrl: normalizedUrl,
+        archiveKey: `X:${item.id}`,
+        mediaId: item.id,
+        ext,
+        isLivestream: false,
+        payload: isYtdlOrHls
+          ? {
+              mode: "merge",
+              useCookies: true,
+              caption: item.title,
+            }
+          : {
+              directMedia: true,
+              isGif: item.mediaType === "gif",
+              caption: item.title,
+            },
+      };
+    });
     try {
       const created = await api.enqueueDownloads(reqs);
       onNotify(`+${created.length}`);
@@ -314,6 +356,10 @@ export function XPage({
   };
 
   const selectedItems = filteredMedia.filter((m) => selectedIds.has(m.id));
+  const totalCreatorsMediaCount = useMemo(
+    () => creators.reduce((sum, c) => sum + (c.mediaCount || 0), 0),
+    [creators]
+  );
 
   return (
     <div className="flex flex-col lg:flex-row gap-4 p-4 md:p-5 pb-24 min-h-0 flex-1">
@@ -355,7 +401,7 @@ export function XPage({
           }`}
         >
           <span>{t.x.allCreators}</span>
-          <span className="font-mono text-muted">{mediaItems.length}</span>
+          <span className="font-mono text-muted">{totalCreatorsMediaCount}</span>
         </button>
 
         <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-0.5">
@@ -364,6 +410,7 @@ export function XPage({
           ) : (
             filteredCreators.map((c) => {
               const active = activeCreator.toLowerCase() === c.handle.toLowerCase();
+              const avatarBroken = failedAvatars.has(c.handle);
               return (
                 <div
                   key={c.handle}
@@ -374,10 +421,13 @@ export function XPage({
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="w-7 h-7 rounded-full bg-secondary border border-border flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                      {c.avatarUrl ? (
+                      {c.avatarUrl && !avatarBroken ? (
                         <img
                           src={proxyThumbUrl(c.avatarUrl)}
                           alt={c.handle}
+                          onError={() =>
+                            setFailedAvatars((prev) => new Set(prev).add(c.handle))
+                          }
                           className="w-full h-full object-cover"
                         />
                       ) : (

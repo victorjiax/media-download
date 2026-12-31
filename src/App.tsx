@@ -20,8 +20,29 @@ import { WebStreamPage } from "./pages/WebStreamPage";
 import { XPage } from "./pages/XPage";
 import type { AppBootstrapInfo, AppSettings, DownloadTaskRecord, NavPage } from "./types";
 
+export const DEFAULT_TG_GUEST_PROXIES = [
+  {
+    name: "Telegram Web Preview (t.me/s)",
+    urlTemplate: "https://t.me/s/{channel}/{id}",
+    kind: "mirror" as const,
+    enabled: true,
+  },
+  {
+    name: "TelegramDownloader",
+    urlTemplate: "https://telegramdownloader.net/",
+    kind: "web" as const,
+    enabled: true,
+  },
+  {
+    name: "DownloadVideos365 (TG)",
+    urlTemplate: "https://www.downloadvideos365.com/en/Telegram",
+    kind: "web" as const,
+    enabled: true,
+  },
+];
+
 const DEFAULT_SETTINGS: AppSettings = {
-  downloadDir: "Downloads/MediaVault",
+  downloadDir: "Downloads/MediaDownload",
   namingTemplate: "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}",
   proxyUrl: "",
   maxConcurrentDownloads: 3,
@@ -41,6 +62,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   cookieMode: "file",
   cookieBrowser: "firefox",
   tgApiId: null,
+  tgGuestProxies: DEFAULT_TG_GUEST_PROXIES,
   customYtdlpPath: "",
   customGallerydlPath: "",
   customFfmpegPath: "",
@@ -204,7 +226,7 @@ export function App() {
           refreshBootstrap();
           if (ev.notifyOnComplete !== false && typeof Notification !== "undefined") {
             const sendNotif = () => {
-              new Notification("MediaVault", {
+              new Notification("MediaDownload", {
                 body: `All downloads finished (${ev.lastTitle})`,
               });
             };
@@ -250,7 +272,7 @@ export function App() {
       <header className="h-11 px-3 border-b border-border bg-sidebar flex items-center justify-between gap-3 shrink-0 select-none">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-6 h-6 rounded-md bg-primary text-primary-fg flex items-center justify-center font-bold text-xs shadow-sm">
-            MV
+            MD
           </div>
           <span className="font-semibold text-sm tracking-tight">{t.appName}</span>
           {bootstrap.isPortable && (
@@ -438,6 +460,8 @@ export function App() {
           {page === "tg" && (
             <TelegramPage
               t={t}
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
               prefillUrl={prefill?.target === "tg" ? prefill.url : undefined}
               onConsumePrefill={() => setPrefill(null)}
               onNotify={showToast}
@@ -468,6 +492,8 @@ export function App() {
             <SettingsPage
               t={t}
               settings={settings}
+              isPortable={bootstrap.isPortable}
+              dataDir={bootstrap.dataDir}
               hasXCookie={bootstrap.hasXCookie}
               hasTgApiHash={bootstrap.hasTgApiHash}
               onSaveSettings={handleSaveSettings}

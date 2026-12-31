@@ -63,6 +63,7 @@ fn serve_local_archived_media(
                 return tauri::http::Response::builder()
                     .status(206)
                     .header("Content-Type", mime)
+                    .header("Access-Control-Allow-Origin", "*")
                     .header("Accept-Ranges", "bytes")
                     .header("Content-Range", format!("bytes {}-{}/{}", start, actual_end, total_len))
                     .header("Content-Length", chunk_len.to_string())
@@ -76,6 +77,7 @@ fn serve_local_archived_media(
     if total_len > 25 * 1024 * 1024 {
         return tauri::http::Response::builder()
             .status(416)
+            .header("Access-Control-Allow-Origin", "*")
             .header("Accept-Ranges", "bytes")
             .body(Vec::new())
             .unwrap();
@@ -91,6 +93,7 @@ fn serve_local_archived_media(
     tauri::http::Response::builder()
         .status(200)
         .header("Content-Type", mime)
+        .header("Access-Control-Allow-Origin", "*")
         .header("Accept-Ranges", "bytes")
         .header("Cache-Control", "private, max-age=3600")
         .body(buf)
@@ -99,7 +102,7 @@ fn serve_local_archived_media(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let paths = Arc::new(AppPaths::resolve().expect("Failed to initialize MediaVault data paths"));
+    let paths = Arc::new(AppPaths::resolve().expect("Failed to initialize MediaDownload data paths"));
     let db = Arc::new(Database::open(&paths.db_path).expect("Failed to open SQLite database"));
 
     let settings: AppSettings = db
@@ -107,7 +110,7 @@ pub fn run() {
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| AppSettings::default_for_dir(&paths.data_dir));
+        .unwrap_or_else(|| AppSettings::default_for_paths(&paths));
 
     // Hydrate runtime cookie file from DPAPI encrypted secret if present
     if let Some(cookies) = load_secret_file(&paths.secrets_dir, "x_cookies") {
@@ -127,8 +130,9 @@ pub fn run() {
         scheduler: DownloadScheduler::new(max_conc),
         tg: tg_sidecar,
         clipboard_enabled: Arc::clone(&clipboard_enabled),
-        runtime_logs: Mutex::new(vec!["MediaVault core initialized".to_string()]),
+        runtime_logs: Mutex::new(vec!["MediaDownload core initialized".to_string()]),
         x_fetch_cancel: Mutex::new(None),
+        web_inspect_cancel: Mutex::new(None),
     };
 
     let app = tauri::Builder::default()
@@ -145,7 +149,7 @@ pub fn run() {
         .manage(app_state)
         .register_asynchronous_uri_scheme_protocol("mvproxy", |ctx, request, responder| {
             // 1) `?local=<path>` serves verified SQLite-archived local Vault media (with HTTP Range for video)
-            // 2) `?url=<http(s)>` routes remote X/Web thumbnail requests through proxy + SSRF guard + disk cache
+            // 2) `?url=<http(s)>` routes remote X/Web/TG thumbnail requests through proxy + SSRF guard + disk cache
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
             let range_hdr = request
@@ -165,10 +169,10 @@ pub fn run() {
                 let state = app.state::<AppState>();
 
                 if let Some(lp) = local_path {
-                    // Strict whitelist: only files recorded in media_archive can be read
                     if !state.db.is_archived_local_path(&lp) {
                         let resp = tauri::http::Response::builder()
                             .status(403)
+                            .header("Access-Control-Allow-Origin", "*")
                             .body(Vec::new())
                             .unwrap();
                         responder.respond(resp);
@@ -191,6 +195,7 @@ pub fn run() {
                 if proxy_media::validate_public_http_url(&target_url).is_err() {
                     let resp = tauri::http::Response::builder()
                         .status(400)
+                        .header("Access-Control-Allow-Origin", "*")
                         .body(Vec::new())
                         .unwrap();
                     responder.respond(resp);
@@ -205,6 +210,7 @@ pub fn run() {
                         let resp = tauri::http::Response::builder()
                             .status(200)
                             .header("Content-Type", ct)
+                            .header("Access-Control-Allow-Origin", "*")
                             .header("Cache-Control", "public, max-age=86400")
                             .body(bytes)
                             .unwrap();
@@ -213,6 +219,7 @@ pub fn run() {
                     Err(_) => {
                         let resp = tauri::http::Response::builder()
                             .status(502)
+                            .header("Access-Control-Allow-Origin", "*")
                             .body(Vec::new())
                             .unwrap();
                         responder.respond(resp);
@@ -225,13 +232,13 @@ pub fn run() {
             clipboard::spawn_clipboard_watcher(app.handle().clone(), Arc::clone(&clipboard_enabled));
 
             // System Tray setup (Windows close-to-tray background downloads)
-            let show_i = MenuItem::with_id(app, "show", "打开 MediaVault / Open", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "打开 MediaDownload / Open", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "彻底退出 / Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("MediaVault")
+                .tooltip("MediaDownload")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -282,6 +289,11 @@ pub fn run() {
             commands::save_x_cookies_text,
             commands::save_x_tokens,
             commands::save_tg_api_credentials,
+            commands::launch_browser_login,
+            commands::test_browser_cookies,
+            commands::update_portable_config_dir,
+            commands::open_local_file,
+            commands::reveal_local_file,
             commands::get_engine_status,
             commands::install_engine,
             commands::test_proxy,
@@ -293,6 +305,7 @@ pub fn run() {
             commands::clear_all_x_creators,
             commands::clear_x_media_cache,
             commands::inspect_web_url,
+            commands::cancel_web_inspect,
             commands::tg_auth_status,
             commands::tg_start_qr_login,
             commands::tg_start_phone_login,
@@ -303,6 +316,7 @@ pub fn run() {
             commands::tg_list_messages,
             commands::tg_resolve_links,
             commands::tg_guest_preview,
+            commands::tg_guest_inspect,
             commands::enqueue_downloads,
             commands::list_download_tasks,
             commands::pause_download_task,
@@ -321,7 +335,7 @@ pub fn run() {
             commands::export_sanitized_logs,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building MediaVault");
+        .expect("error while building MediaDownload");
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {

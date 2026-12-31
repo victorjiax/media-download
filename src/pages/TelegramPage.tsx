@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import {
+  AlertTriangle,
   Download,
+  ExternalLink,
   Film,
+  Globe,
   Image as ImageIcon,
   LayoutGrid,
   Link2,
@@ -16,33 +19,54 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import { api, formatBytes, formatDuration, isTauriRuntime } from "../lib/api";
+import { api, formatBytes, formatDuration, isTauriRuntime, proxyThumbUrl } from "../lib/api";
 import type {
+  AppSettings,
   EnqueueTaskRequest,
+  GuestFailure,
+  GuestMediaItem,
   TgDialogItem,
   TgMediaMessage,
+  TgProxySite,
   TgUserInfo,
 } from "../types";
 
 interface Props {
   t: Dict;
+  settings: AppSettings;
+  onSaveSettings: (s: AppSettings) => Promise<void>;
   prefillUrl?: string;
   onConsumePrefill?: () => void;
   onNotify: (msg: string) => void;
   onNavigateQueue: () => void;
 }
 
+function renderProxyUrl(site: TgProxySite, failure?: GuestFailure): string {
+  let out = site.urlTemplate;
+  if (failure) {
+    out = out
+      .replace("{url}", encodeURIComponent(failure.input))
+      .replace("{channel}", encodeURIComponent(failure.channel || ""))
+      .replace("{id}", encodeURIComponent(failure.messageId || ""));
+  }
+  return out;
+}
+
 export function TelegramPage({
   t,
+  settings,
+  onSaveSettings,
   prefillUrl,
   onConsumePrefill,
   onNotify,
   onNavigateQueue,
 }: Props) {
-  const [mode, setMode] = useState<"groups" | "links">("groups");
+  // Default directly to "links" (zero-login mode) until MTProto login is detected!
+  const [mode, setMode] = useState<"groups" | "links">("links");
+  const modeTouchedRef = useRef(false);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
     const saved = localStorage.getItem("mv_tg_view_mode");
-    return saved === "grid" ? "grid" : "list";
+    return saved === "list" ? "list" : "grid";
   });
   const changeViewMode = (m: "list" | "grid") => {
     setViewMode(m);
@@ -57,10 +81,17 @@ export function TelegramPage({
   const [mediaFilter, setMediaFilter] = useState("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  // Links mode
+  // Links & zero-login guest mode
   const [linksText, setLinksText] = useState("");
   const [expandAlbums, setExpandAlbums] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [guestItems, setGuestItems] = useState<GuestMediaItem[]>([]);
+  const [selectedGuestIds, setSelectedGuestIds] = useState<Set<string>>(new Set());
+  const [guestFailures, setGuestFailures] = useState<GuestFailure[]>([]);
+  const [brokenGuestThumbs, setBrokenGuestThumbs] = useState<Set<string>>(new Set());
+  const [showAddSite, setShowAddSite] = useState(false);
+  const [customSiteName, setCustomSiteName] = useState("");
+  const [customSiteUrl, setCustomSiteUrl] = useState("");
 
   // Auth modal state
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -80,6 +111,9 @@ export function TelegramPage({
       const info = await api.tgAuthStatus();
       setUser(info);
       if (info.authorized) {
+        if (!modeTouchedRef.current) {
+          setMode("groups");
+        }
         const list = await api.tgListDialogs(100);
         setDialogs(list);
       }
@@ -110,6 +144,7 @@ export function TelegramPage({
           setShowAuthModal(false);
           setQrImgData("");
           setQrUrl("");
+          setMode("groups");
           refreshAuth();
           onNotify("Telegram MTProto authorized");
         } else if (d.status === "need_password") {
@@ -146,6 +181,7 @@ export function TelegramPage({
 
   useEffect(() => {
     if (prefillUrl) {
+      modeTouchedRef.current = true;
       setMode("links");
       setLinksText((prev) => (prev ? `${prev}\n${prefillUrl}` : prefillUrl));
       onConsumePrefill?.();
@@ -208,6 +244,15 @@ export function TelegramPage({
     });
   };
 
+  const toggleGuestItem = (id: string) => {
+    setSelectedGuestIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const enqueueTgMessages = async (list: TgMediaMessage[], authorName: string) => {
     if (!list.length) return;
     const reqs: EnqueueTaskRequest[] = list.map((m) => {
@@ -240,6 +285,32 @@ export function TelegramPage({
     }
   };
 
+  const enqueueGuestItems = async (itemsToQueue: GuestMediaItem[]) => {
+    if (!itemsToQueue.length) return;
+    const reqs: EnqueueTaskRequest[] = itemsToQueue.map((item) => ({
+      platform: "TG",
+      engine: item.mediaType === "photo" ? "guest · photo" : "guest · video",
+      title: item.title,
+      author: item.channel || "PublicTelegram",
+      sourceUrl: item.mediaUrl,
+      archiveKey: `TG_GUEST:${item.id}`,
+      mediaId: item.id,
+      ext: item.ext || (item.mediaType === "photo" ? "jpg" : "mp4"),
+      isLivestream: false,
+      payload: {
+        directMedia: true,
+        caption: item.title,
+      },
+    }));
+    try {
+      const created = await api.enqueueDownloads(reqs);
+      onNotify(`+${created.length}`);
+      onNavigateQueue();
+    } catch (e) {
+      onNotify(String(e));
+    }
+  };
+
   const handleResolveLinks = async () => {
     const lines = linksText
       .split("\n")
@@ -249,28 +320,15 @@ export function TelegramPage({
     setLoading(true);
     try {
       if (!user.authorized) {
-        const guestReqs: EnqueueTaskRequest[] = [];
-        for (const line of lines) {
-          const preview = await api.tgGuestPreview(line);
-          if (preview.supported && preview.directVideoUrl) {
-            guestReqs.push({
-              platform: "TG",
-              engine: "guest-preview",
-              title: preview.title,
-              author: "PublicPreview",
-              sourceUrl: preview.directVideoUrl,
-              mediaId: String(Date.now()),
-              ext: "mp4",
-              isLivestream: false,
-              payload: { directMedia: true },
-            });
-          } else {
-            onNotify(preview.reason);
-          }
-        }
-        if (guestReqs.length) {
-          await api.enqueueDownloads(guestReqs);
-          onNavigateQueue();
+        setBrokenGuestThumbs(new Set());
+        const res = await api.tgGuestInspect(lines);
+        setGuestItems(res.items);
+        setSelectedGuestIds(new Set(res.items.map((x) => x.id)));
+        setGuestFailures(res.failures);
+        if (res.items.length > 0) {
+          onNotify(`+${res.items.length} media ready`);
+        } else if (res.failures.length > 0) {
+          onNotify(res.failures[0].reason);
         }
       } else {
         const items = await api.tgResolveLinks(lines, expandAlbums);
@@ -287,6 +345,50 @@ export function TelegramPage({
     }
   };
 
+  const handleOpenFallbackSite = async (site: TgProxySite, failure?: GuestFailure) => {
+    const linkToCopy =
+      failure?.input ||
+      linksText
+        .split("\n")
+        .map((l) => l.trim())
+        .find(Boolean) ||
+      "";
+    if (linkToCopy && navigator.clipboard) {
+      try {
+        await navigator.clipboard.writeText(linkToCopy);
+      } catch {
+        // ignore clipboard write error
+      }
+    }
+    const targetUrl = renderProxyUrl(site, failure);
+    try {
+      await api.launchBrowserLogin("default", targetUrl);
+      onNotify(`${t.tg.guestCopiedOpen}: ${site.name}`);
+    } catch (e) {
+      onNotify(String(e));
+    }
+  };
+
+  const handleQuickAddSite = async () => {
+    const name = customSiteName.trim();
+    const urlTemplate = customSiteUrl.trim();
+    if (!name || !urlTemplate) return;
+    if (!(urlTemplate.startsWith("http://") || urlTemplate.startsWith("https://"))) {
+      onNotify("URL must start with http:// or https://");
+      return;
+    }
+    const nextProxies: TgProxySite[] = [
+      ...(settings.tgGuestProxies || []),
+      { name, urlTemplate, kind: "web", enabled: true },
+    ];
+    await onSaveSettings({ ...settings, tgGuestProxies: nextProxies });
+    setCustomSiteName("");
+    setCustomSiteUrl("");
+    setShowAddSite(false);
+  };
+
+  const enabledProxySites = (settings.tgGuestProxies || []).filter((s) => s.enabled);
+  const suggestProxyFailures = guestFailures.filter((f) => f.suggestProxySites);
   const filteredDialogs = dialogs.filter(
     (d) =>
       d.title.toLowerCase().includes(chatQuery.toLowerCase()) ||
@@ -298,20 +400,26 @@ export function TelegramPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex rounded-lg bg-card p-1 border border-border text-xs">
           <button
-            onClick={() => setMode("groups")}
-            className={`px-3 py-1.5 rounded-md font-medium cursor-pointer transition ${
-              mode === "groups" ? "bg-primary text-primary-fg" : "text-muted"
-            }`}
-          >
-            {t.tg.modeGroups}
-          </button>
-          <button
-            onClick={() => setMode("links")}
+            onClick={() => {
+              modeTouchedRef.current = true;
+              setMode("links");
+            }}
             className={`px-3 py-1.5 rounded-md font-medium cursor-pointer transition ${
               mode === "links" ? "bg-primary text-primary-fg" : "text-muted"
             }`}
           >
             {t.tg.modeLinks}
+          </button>
+          <button
+            onClick={() => {
+              modeTouchedRef.current = true;
+              setMode("groups");
+            }}
+            className={`px-3 py-1.5 rounded-md font-medium cursor-pointer transition ${
+              mode === "groups" ? "bg-primary text-primary-fg" : "text-muted"
+            }`}
+          >
+            {t.tg.modeGroups}
           </button>
         </div>
 
@@ -327,6 +435,7 @@ export function TelegramPage({
                   setUser({ authorized: false });
                   setDialogs([]);
                   setMessages([]);
+                  setMode("links");
                 }}
                 className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-error text-muted hover:text-error cursor-pointer flex items-center gap-1"
               >
@@ -335,194 +444,258 @@ export function TelegramPage({
               </button>
             </>
           ) : (
-            <button
-              onClick={() => setShowAuthModal(true)}
-              className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer flex items-center gap-1.5"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              {t.tg.loginBtn}
-            </button>
+            <>
+              <span className="px-2.5 py-1 rounded-full bg-primary/10 text-primary font-medium">
+                {t.tg.guestMode}
+              </span>
+              <button
+                onClick={() => setShowAuthModal(true)}
+                className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary font-medium cursor-pointer flex items-center gap-1.5"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {t.tg.loginBtn}
+              </button>
+            </>
           )}
         </div>
       </div>
 
       {!user.authorized && (
-        <div className="rounded-xl p-3.5 bg-warning/10 border border-warning/40 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div className="rounded-xl p-3.5 bg-primary/10 border border-primary/30 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ShieldAlert className="w-4 h-4 text-warning shrink-0" />
-            <span>{t.tg.guestBanner}</span>
+            <ShieldAlert className="w-4 h-4 text-primary shrink-0" />
+            <span className="leading-relaxed">{t.tg.guestBanner}</span>
           </div>
-          <button
-            onClick={() => setShowAuthModal(true)}
-            className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium cursor-pointer shrink-0"
-          >
-            {t.tg.loginBtn}
-          </button>
         </div>
       )}
 
       {mode === "groups" ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-4 bg-card border border-border rounded-xl p-3 space-y-2.5">
-            <div className="flex items-center gap-2">
-              <input
-                value={chatQuery}
-                onChange={(e) => setChatQuery(e.target.value)}
-                placeholder={t.tg.searchChats}
-                className="flex-1 px-3 py-1.5 rounded-lg bg-bg border border-border text-xs focus:outline-none focus:border-primary"
-              />
+        !user.authorized ? (
+          <div className="bg-card border border-border rounded-xl p-8 text-center space-y-3">
+            <p className="text-xs text-muted max-w-lg mx-auto leading-relaxed">
+              {t.tg.guestGroupsHint}
+            </p>
+            <div className="flex flex-wrap justify-center gap-2 text-xs">
               <button
-                onClick={refreshAuth}
-                title={t.tg.refreshChats}
-                className="p-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
+                onClick={() => setMode("links")}
+                className="px-4 py-2 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                {t.tg.modeLinks}
+              </button>
+              <button
+                onClick={() => setShowAuthModal(true)}
+                className="px-4 py-2 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
+              >
+                {t.tg.loginBtn}
               </button>
             </div>
-            <div className="space-y-1.5 max-h-[520px] overflow-y-auto">
-              {filteredDialogs.map((d) => {
-                const active = activeDialog?.id === d.id;
-                return (
-                  <button
-                    key={d.id}
-                    onClick={() => handleSelectDialog(d)}
-                    className={`w-full text-left p-2.5 rounded-lg border transition cursor-pointer ${
-                      active ? "border-primary bg-primary/10" : "border-transparent hover:bg-secondary"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-xs truncate">{d.title}</span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {d.no_forwards && <Lock className="w-3 h-3 text-warning" />}
-                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-bg border border-border text-muted">
-                          {d.is_forum ? "Forum" : d.is_private ? "Private" : "Public"}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="text-[11px] text-muted mt-0.5 truncate font-mono">
-                      {d.username ? `@${d.username}` : `/c/${d.id}`}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
           </div>
-
-          <div className="lg:col-span-8 bg-card border border-border rounded-xl p-4 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border">
-              <div className="min-w-0">
-                <h3 className="font-semibold text-sm truncate">{activeDialog?.title || "—"}</h3>
-                <p className="text-xs text-muted mt-0.5">
-                  {activeDialog
-                    ? `${activeDialog.peer_type} · ${activeDialog.username ? `@${activeDialog.username}` : `/c/${activeDialog.id}`}`
-                    : t.tg.searchChats}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="inline-flex rounded-md bg-bg p-0.5 border border-border">
-                  <button
-                    onClick={() => changeViewMode("grid")}
-                    title={t.x.viewGrid}
-                    className={`p-1 rounded cursor-pointer transition ${
-                      viewMode === "grid" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => changeViewMode("list")}
-                    title={t.x.viewList}
-                    className={`p-1 rounded cursor-pointer transition ${
-                      viewMode === "list" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <select
-                  value={mediaFilter}
-                  onChange={(e) => {
-                    setMediaFilter(e.target.value);
-                    if (activeDialog) loadMessages(activeDialog, 0, false);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
-                >
-                  <option value="all">{t.tg.filterAll}</option>
-                  <option value="video">{t.tg.filterVideo}</option>
-                  <option value="photo">{t.tg.filterPhoto}</option>
-                  <option value="document">{t.tg.filterDoc}</option>
-                </select>
-                {activeDialog && (
-                  <button
-                    onClick={handleSubscribeDialog}
-                    className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-success cursor-pointer flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>{t.tg.subscribeChat}</span>
-                  </button>
-                )}
-                {messages.length > 0 && (
-                  <>
-                    <button
-                      onClick={() =>
-                        setSelectedIds(new Set(messages.map((m) => `${m.chat_id}:${m.message_id}`)))
-                      }
-                      className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
-                    >
-                      {t.tg.selectPage}
-                    </button>
-                    {selectedIds.size > 0 && (
-                      <button
-                        onClick={() => setSelectedIds(new Set())}
-                        className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
-                      >
-                        {t.tg.clearSel}
-                      </button>
-                    )}
-                  </>
-                )}
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-4 bg-card border border-border rounded-xl p-3 space-y-2.5">
+              <div className="flex items-center gap-2">
+                <input
+                  value={chatQuery}
+                  onChange={(e) => setChatQuery(e.target.value)}
+                  placeholder={t.tg.searchChats}
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-bg border border-border text-xs focus:outline-none focus:border-primary"
+                />
                 <button
-                  onClick={() =>
-                    enqueueTgMessages(
-                      messages.filter((m) => selectedIds.has(`${m.chat_id}:${m.message_id}`)),
-                      activeDialog?.title || "Telegram"
-                    )
-                  }
-                  disabled={selectedIds.size === 0}
-                  className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                  onClick={refreshAuth}
+                  title={t.tg.refreshChats}
+                  className="p-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>
-                    {t.tg.downloadSelected} ({selectedIds.size})
-                  </span>
+                  <RefreshCw className="w-3.5 h-3.5" />
                 </button>
               </div>
-            </div>
-
-            {viewMode === "list" ? (
-              <div className="space-y-2 max-h-[460px] overflow-y-auto">
-                {messages.map((m) => {
-                  const key = `${m.chat_id}:${m.message_id}`;
-                  const checked = selectedIds.has(key);
-                  const dur = formatDuration(m.duration);
+              <div className="space-y-1.5 max-h-[520px] overflow-y-auto">
+                {filteredDialogs.map((d) => {
+                  const active = activeDialog?.id === d.id;
                   return (
-                    <div
-                      key={key}
-                      onClick={() => toggleMsg(m)}
-                      className={`flex items-center justify-between gap-3 p-2.5 rounded-lg bg-bg border cursor-pointer transition ${
-                        checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
+                    <button
+                      key={d.id}
+                      onClick={() => handleSelectDialog(d)}
+                      className={`w-full text-left p-2.5 rounded-lg border transition cursor-pointer ${
+                        active ? "border-primary bg-primary/10" : "border-transparent hover:bg-secondary"
                       }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleMsg(m)}
-                          className="w-4 h-4 accent-primary shrink-0"
-                        />
-                        <div className="w-12 h-9 rounded-md bg-secondary/60 border border-border overflow-hidden flex items-center justify-center shrink-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-xs truncate">{d.title}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {d.no_forwards && <Lock className="w-3 h-3 text-warning" />}
+                          <span className="px-1.5 py-0.5 rounded text-[11px] bg-bg border border-border text-muted">
+                            {d.is_forum ? "Forum" : d.is_private ? "Private" : "Public"}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-muted mt-0.5 truncate font-mono">
+                        {d.username ? `@${d.username}` : `/c/${d.id}`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="lg:col-span-8 bg-card border border-border rounded-xl p-4 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border">
+                <div className="min-w-0">
+                  <h3 className="font-semibold text-sm truncate">{activeDialog?.title || "—"}</h3>
+                  <p className="text-xs text-muted mt-0.5">
+                    {activeDialog
+                      ? `${activeDialog.peer_type} · ${activeDialog.username ? `@${activeDialog.username}` : `/c/${activeDialog.id}`}`
+                      : t.tg.searchChats}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <div className="inline-flex rounded-md bg-bg p-0.5 border border-border">
+                    <button
+                      onClick={() => changeViewMode("grid")}
+                      title={t.x.viewGrid}
+                      className={`p-1 rounded cursor-pointer transition ${
+                        viewMode === "grid" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => changeViewMode("list")}
+                      title={t.x.viewList}
+                      className={`p-1 rounded cursor-pointer transition ${
+                        viewMode === "list" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <select
+                    value={mediaFilter}
+                    onChange={(e) => {
+                      setMediaFilter(e.target.value);
+                      if (activeDialog) loadMessages(activeDialog, 0, false);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
+                  >
+                    <option value="all">{t.tg.filterAll}</option>
+                    <option value="video">{t.tg.filterVideo}</option>
+                    <option value="photo">{t.tg.filterPhoto}</option>
+                    <option value="document">{t.tg.filterDoc}</option>
+                  </select>
+                  {activeDialog && (
+                    <button
+                      onClick={handleSubscribeDialog}
+                      className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-success cursor-pointer flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{t.tg.subscribeChat}</span>
+                    </button>
+                  )}
+                  {messages.length > 0 && (
+                    <>
+                      <button
+                        onClick={() =>
+                          setSelectedIds(new Set(messages.map((m) => `${m.chat_id}:${m.message_id}`)))
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                      >
+                        {t.tg.selectPage}
+                      </button>
+                      {selectedIds.size > 0 && (
+                        <button
+                          onClick={() => setSelectedIds(new Set())}
+                          className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                        >
+                          {t.tg.clearSel}
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    onClick={() =>
+                      enqueueTgMessages(
+                        messages.filter((m) => selectedIds.has(`${m.chat_id}:${m.message_id}`)),
+                        activeDialog?.title || "Telegram"
+                      )
+                    }
+                    disabled={selectedIds.size === 0}
+                    className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {t.tg.downloadSelected} ({selectedIds.size})
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {viewMode === "list" ? (
+                <div className="space-y-2 max-h-[460px] overflow-y-auto">
+                  {messages.map((m) => {
+                    const key = `${m.chat_id}:${m.message_id}`;
+                    const checked = selectedIds.has(key);
+                    const dur = formatDuration(m.duration);
+                    return (
+                      <div
+                        key={key}
+                        onClick={() => toggleMsg(m)}
+                        className={`flex items-center justify-between gap-3 p-2.5 rounded-lg bg-bg border cursor-pointer transition ${
+                          checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleMsg(m)}
+                            className="w-4 h-4 accent-primary shrink-0"
+                          />
+                          <div className="w-12 h-9 rounded-md bg-secondary/60 border border-border overflow-hidden flex items-center justify-center shrink-0">
+                            {m.thumb_base64 ? (
+                              <img
+                                src={m.thumb_base64}
+                                alt={m.file_name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : m.media_type === "photo" ? (
+                              <ImageIcon className="w-4 h-4 text-muted" />
+                            ) : (
+                              <Film className="w-4 h-4 text-muted" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium truncate">{m.file_name}</div>
+                            <div className="text-[11px] text-muted mt-0.5 truncate">
+                              {m.media_type.toUpperCase()}
+                              {dur ? ` · ${dur}` : ""}
+                              {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
+                              {m.caption ? ` · ${m.caption.slice(0, 60)}` : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-xs font-mono text-muted shrink-0">
+                          {formatBytes(m.size_bytes)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-[460px] overflow-y-auto pr-0.5">
+                  {messages.map((m) => {
+                    const key = `${m.chat_id}:${m.message_id}`;
+                    const checked = selectedIds.has(key);
+                    const dur = formatDuration(m.duration);
+                    return (
+                      <div
+                        key={key}
+                        onClick={() => toggleMsg(m)}
+                        className={`rounded-xl bg-bg border overflow-hidden cursor-pointer transition hover:border-primary ${
+                          checked ? "border-primary ring-2 ring-primary/30" : "border-border"
+                        }`}
+                      >
+                        <div className="relative aspect-video bg-secondary/50 flex items-center justify-center overflow-hidden">
                           {m.thumb_base64 ? (
                             <img
                               src={m.thumb_base64}
@@ -530,123 +703,337 @@ export function TelegramPage({
                               className="w-full h-full object-cover"
                             />
                           ) : m.media_type === "photo" ? (
-                            <ImageIcon className="w-4 h-4 text-muted" />
+                            <ImageIcon className="w-7 h-7 text-muted" />
                           ) : (
-                            <Film className="w-4 h-4 text-muted" />
+                            <Film className="w-7 h-7 text-muted" />
                           )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium truncate">{m.file_name}</div>
-                          <div className="text-[11px] text-muted mt-0.5 truncate">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleMsg(m)}
+                            className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer z-10"
+                          />
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2 z-10">
                             {m.media_type.toUpperCase()}
-                            {dur ? ` · ${dur}` : ""}
-                            {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
-                            {m.caption ? ` · ${m.caption.slice(0, 60)}` : ""}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-bg/85 border border-border absolute bottom-2 right-2 z-10">
+                            {dur ? `${dur} · ` : ""}
+                            {formatBytes(m.size_bytes)}
+                          </span>
+                        </div>
+                        <div className="p-2.5 space-y-0.5">
+                          <div className="text-xs font-medium truncate">{m.file_name}</div>
+                          <div className="text-[11px] text-muted truncate">
+                            {m.caption || (m.width && m.height ? `${m.width}×${m.height}` : `#${m.message_id}`)}
                           </div>
                         </div>
                       </div>
-                      <span className="text-xs font-mono text-muted shrink-0">
-                        {formatBytes(m.size_bytes)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-[460px] overflow-y-auto pr-0.5">
-                {messages.map((m) => {
-                  const key = `${m.chat_id}:${m.message_id}`;
-                  const checked = selectedIds.has(key);
-                  const dur = formatDuration(m.duration);
-                  return (
-                    <div
-                      key={key}
-                      onClick={() => toggleMsg(m)}
-                      className={`rounded-xl bg-bg border overflow-hidden cursor-pointer transition hover:border-primary ${
-                        checked ? "border-primary ring-2 ring-primary/30" : "border-border"
+                    );
+                  })}
+                </div>
+              )}
+
+              {activeDialog && nextOffset > 0 && (
+                <button
+                  onClick={() => loadMessages(activeDialog, nextOffset, true)}
+                  disabled={loading}
+                  className="w-full py-2 rounded-lg bg-secondary border border-border hover:border-primary text-xs font-medium cursor-pointer"
+                >
+                  {t.tg.loadMore}
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="space-y-4">
+          {/* Batch Link Input Card */}
+          <div className="bg-card border border-border rounded-xl p-4 space-y-3">
+            <label className="text-sm font-medium flex items-center gap-2">
+              <Link2 className="w-4 h-4 text-primary" />
+              <span>{t.tg.linksLabel}</span>
+            </label>
+            <textarea
+              rows={4}
+              value={linksText}
+              onChange={(e) => setLinksText(e.target.value)}
+              placeholder={"https://t.me/channel_name/1234\nhttps://t.me/channel_name/100-105\n@public_channel"}
+              className="w-full p-3 rounded-lg bg-bg border border-border font-mono text-xs focus:outline-none focus:border-primary"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              {user.authorized ? (
+                <label className="inline-flex items-center gap-2 text-muted cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={expandAlbums}
+                    onChange={(e) => setExpandAlbums(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  {t.tg.expandAlbums}
+                </label>
+              ) : (
+                <span className="text-muted">
+                  {enabledProxySites.length > 0
+                    ? `${t.settings.tgProxyTitle}: ${enabledProxySites.length}`
+                    : ""}
+                </span>
+              )}
+              <button
+                onClick={handleResolveLinks}
+                disabled={loading}
+                className="px-4 py-2 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {loading
+                  ? "..."
+                  : user.authorized
+                  ? t.tg.parseLinksLoggedInBtn
+                  : t.tg.parseLinksBtn}
+              </button>
+            </div>
+          </div>
+
+          {/* Guest Parsed Media Results (Grid / List with Thumbnails) */}
+          {!user.authorized && guestItems.length > 0 && (
+            <div className="bg-card border border-border rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-sm">{t.tg.guestParsedTitle}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-secondary font-mono text-muted">
+                    {guestItems.length}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-md bg-bg p-0.5 border border-border">
+                    <button
+                      onClick={() => changeViewMode("grid")}
+                      title={t.x.viewGrid}
+                      className={`p-1 rounded cursor-pointer transition ${
+                        viewMode === "grid" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
                       }`}
                     >
-                      <div className="relative aspect-video bg-secondary/50 flex items-center justify-center overflow-hidden">
-                        {m.thumb_base64 ? (
-                          <img
-                            src={m.thumb_base64}
-                            alt={m.file_name}
-                            className="w-full h-full object-cover"
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => changeViewMode("list")}
+                      title={t.x.viewList}
+                      className={`p-1 rounded cursor-pointer transition ${
+                        viewMode === "list" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <button
+                    onClick={() => setSelectedGuestIds(new Set(guestItems.map((i) => i.id)))}
+                    className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                  >
+                    {t.tg.selectPage}
+                  </button>
+                  <button
+                    onClick={() => setSelectedGuestIds(new Set())}
+                    className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                  >
+                    {t.tg.clearSel}
+                  </button>
+                  <button
+                    onClick={() =>
+                      enqueueGuestItems(guestItems.filter((i) => selectedGuestIds.has(i.id)))
+                    }
+                    disabled={selectedGuestIds.size === 0}
+                    className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-semibold disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {t.tg.downloadSelected} ({selectedGuestIds.size})
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {viewMode === "grid" ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {guestItems.map((item) => {
+                    const checked = selectedGuestIds.has(item.id);
+                    const thumbBroken = brokenGuestThumbs.has(item.id);
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => toggleGuestItem(item.id)}
+                        className={`rounded-xl bg-bg border overflow-hidden cursor-pointer transition hover:border-primary ${
+                          checked ? "border-primary ring-2 ring-primary/30" : "border-border"
+                        }`}
+                      >
+                        <div className="relative aspect-video bg-secondary/50 flex items-center justify-center overflow-hidden">
+                          {item.thumbnailUrl && !thumbBroken ? (
+                            <img
+                              src={proxyThumbUrl(item.thumbnailUrl)}
+                              alt={item.title}
+                              loading="lazy"
+                              onError={() =>
+                                setBrokenGuestThumbs((prev) => new Set(prev).add(item.id))
+                              }
+                              className="w-full h-full object-cover"
+                            />
+                          ) : item.mediaType === "photo" ? (
+                            <ImageIcon className="w-7 h-7 text-muted" />
+                          ) : (
+                            <Film className="w-7 h-7 text-muted" />
+                          )}
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleGuestItem(item.id)}
+                            className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer z-10"
                           />
-                        ) : m.media_type === "photo" ? (
-                          <ImageIcon className="w-7 h-7 text-muted" />
-                        ) : (
-                          <Film className="w-7 h-7 text-muted" />
-                        )}
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleMsg(m)}
-                          className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer z-10"
-                        />
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2 z-10">
-                          {m.media_type.toUpperCase()}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-bg/85 border border-border absolute bottom-2 right-2 z-10">
-                          {dur ? `${dur} · ` : ""}
-                          {formatBytes(m.size_bytes)}
-                        </span>
-                      </div>
-                      <div className="p-2.5 space-y-0.5">
-                        <div className="text-xs font-medium truncate">{m.file_name}</div>
-                        <div className="text-[11px] text-muted truncate">
-                          {m.caption || (m.width && m.height ? `${m.width}×${m.height}` : `#${m.message_id}`)}
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2 z-10">
+                            {item.mediaType.toUpperCase()}
+                          </span>
+                        </div>
+                        <div className="p-2.5 space-y-0.5">
+                          <div className="text-xs font-medium truncate">{item.title}</div>
+                          <div className="text-[11px] text-muted font-mono truncate">
+                            @{item.channel} #{item.messageId}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {guestItems.map((item) => {
+                    const checked = selectedGuestIds.has(item.id);
+                    const thumbBroken = brokenGuestThumbs.has(item.id);
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => toggleGuestItem(item.id)}
+                        className={`flex items-center justify-between gap-3 p-2.5 rounded-lg bg-bg border cursor-pointer transition ${
+                          checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleGuestItem(item.id)}
+                            className="w-4 h-4 accent-primary shrink-0"
+                          />
+                          <div className="w-12 h-9 rounded-md bg-secondary/60 border border-border overflow-hidden flex items-center justify-center shrink-0">
+                            {item.thumbnailUrl && !thumbBroken ? (
+                              <img
+                                src={proxyThumbUrl(item.thumbnailUrl)}
+                                alt={item.title}
+                                loading="lazy"
+                                onError={() =>
+                                  setBrokenGuestThumbs((prev) => new Set(prev).add(item.id))
+                                }
+                                className="w-full h-full object-cover"
+                              />
+                            ) : item.mediaType === "photo" ? (
+                              <ImageIcon className="w-4 h-4 text-muted" />
+                            ) : (
+                              <Film className="w-4 h-4 text-muted" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium truncate">{item.title}</div>
+                            <div className="text-[11px] text-muted font-mono truncate">
+                              {item.mediaType.toUpperCase()} · @{item.channel} #{item.messageId}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-mono text-muted shrink-0">
+                          .{item.ext}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
-            {activeDialog && nextOffset > 0 && (
-              <button
-                onClick={() => loadMessages(activeDialog, nextOffset, true)}
-                disabled={loading}
-                className="w-full py-2 rounded-lg bg-secondary border border-border hover:border-primary text-xs font-medium cursor-pointer"
-              >
-                {t.tg.loadMore}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="bg-card border border-border rounded-xl p-4 space-y-3">
-          <label className="text-sm font-medium flex items-center gap-2">
-            <Link2 className="w-4 h-4 text-primary" />
-            <span>{t.tg.linksLabel}</span>
-          </label>
-          <textarea
-            rows={5}
-            value={linksText}
-            onChange={(e) => setLinksText(e.target.value)}
-            placeholder={"https://t.me/channel_name/1234\nhttps://t.me/c/1984220194/512\nhttps://t.me/channel_name/100-110"}
-            className="w-full p-3 rounded-lg bg-bg border border-border font-mono text-xs focus:outline-none focus:border-primary"
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <label className="inline-flex items-center gap-2 text-muted cursor-pointer">
-              <input
-                type="checkbox"
-                checked={expandAlbums}
-                onChange={(e) => setExpandAlbums(e.target.checked)}
-                className="accent-primary"
-              />
-              {t.tg.expandAlbums}
-            </label>
-            <button
-              onClick={handleResolveLinks}
-              disabled={loading}
-              className="px-4 py-2 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
-            >
-              {t.tg.parseLinksBtn}
-            </button>
-          </div>
+          {/* Fallback Proxy / Parser Websites Panel (auto-shown when direct guest extraction misses) */}
+          {!user.authorized && guestFailures.length > 0 && (
+            <div className="bg-card border border-warning/50 rounded-xl p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
+                  <div>
+                    <h4 className="font-semibold text-sm text-warning">
+                      {t.tg.guestFallbackTitle}
+                    </h4>
+                    <p className="text-muted mt-0.5 leading-relaxed">{t.tg.guestFallbackHint}</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowAddSite((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1 shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t.tg.guestAddSiteBtn}</span>
+                </button>
+              </div>
+
+              {/* Failing links list */}
+              <div className="space-y-1.5">
+                {guestFailures.map((fail, idx) => (
+                  <div
+                    key={`${fail.input}-${idx}`}
+                    className="p-2.5 rounded-lg bg-bg border border-border space-y-1"
+                  >
+                    <div className="font-mono text-[11px] text-fg break-all">{fail.input}</div>
+                    <div className="text-muted">{fail.reason}</div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Clickable Proxy / Parser Websites */}
+              {suggestProxyFailures.length > 0 && enabledProxySites.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {enabledProxySites.map((site, idx) => (
+                    <button
+                      key={`${site.name}-${idx}`}
+                      onClick={() => handleOpenFallbackSite(site, suggestProxyFailures[0])}
+                      className="px-3 py-2 rounded-lg bg-primary/10 border border-primary/40 hover:bg-primary/20 text-primary font-medium cursor-pointer flex items-center gap-1.5 transition"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>{site.name}</span>
+                      <ExternalLink className="w-3 h-3 opacity-80" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Quick inline add custom proxy site */}
+              {showAddSite && (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-border">
+                  <input
+                    value={customSiteName}
+                    onChange={(e) => setCustomSiteName(e.target.value)}
+                    placeholder={t.settings.tgProxyNamePh}
+                    className="sm:col-span-4 px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
+                  />
+                  <input
+                    value={customSiteUrl}
+                    onChange={(e) => setCustomSiteUrl(e.target.value)}
+                    placeholder={t.settings.tgProxyUrlPh}
+                    className="sm:col-span-6 px-2.5 py-1.5 rounded-lg bg-bg border border-border font-mono text-xs"
+                  />
+                  <button
+                    onClick={handleQuickAddSite}
+                    className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 cursor-pointer"
+                  >
+                    {t.settings.tgProxyAdd}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -766,6 +1153,7 @@ export function TelegramPage({
                             setPhoneStep("2fa");
                           } else {
                             setShowAuthModal(false);
+                            setMode("groups");
                             refreshAuth();
                           }
                         } catch (e) {
@@ -792,6 +1180,7 @@ export function TelegramPage({
                         try {
                           await api.tgVerifyPassword(password);
                           setShowAuthModal(false);
+                          setMode("groups");
                           refreshAuth();
                         } catch (e) {
                           onNotify(String(e));

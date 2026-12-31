@@ -64,12 +64,13 @@ pub struct WebInspectRequest {
 }
 
 /// Inspects any web media URL, playlist/multi-P collection, or direct `.m3u8` / `.mpd` stream via `yt-dlp`.
-/// Note: DRM-encrypted streams are explicitly rejected and unsupported.
+/// Note: DRM-encrypted streams are explicitly rejected and unsupported. Supports mid-flight cancellation.
 pub async fn inspect_web_stream(
     req: &WebInspectRequest,
     settings: &AppSettings,
     engines_dir: &Path,
     runtime_cookie_path: &Path,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<WebInspectResult, String> {
     let url = req.url.trim();
     if url.is_empty() {
@@ -109,16 +110,48 @@ pub async fn inspect_web_stream(
         }
     }
 
-    cmd.arg(url);
+    cmd.arg(url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
-    let out = cmd.output().await.map_err(|e| format!("Launch yt-dlp failed: {}", e))?;
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let mut child = cmd.spawn().map_err(|e| format!("Launch yt-dlp failed: {}", e))?;
+    let mut stdout_pipe = child.stdout.take().ok_or("yt-dlp stdout missing")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("yt-dlp stderr missing")?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
+        buf
+    });
+
+    let status = if let Some(rx) = cancel_rx {
+        tokio::select! {
+            _ = rx => {
+                let _ = child.kill().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err("Inspection canceled by user".to_string());
+            }
+            res = child.wait() => res.map_err(|e| format!("yt-dlp wait failed: {}", e))?,
+        }
+    } else {
+        child.wait().await.map_err(|e| format!("yt-dlp wait failed: {}", e))?
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     let stderr_lower = stderr.to_lowercase();
 
     if stderr_lower.contains("drm") {
-        return Err("This stream is DRM-protected. MediaVault does not decrypt or bypass DRM content.".to_string());
+        return Err("This stream is DRM-protected. MediaDownload does not decrypt or bypass DRM content.".to_string());
     }
     if stderr_lower.contains("sign in to confirm") || stderr_lower.contains("not a bot") {
         return Err(
@@ -129,14 +162,14 @@ pub async fn inspect_web_stream(
     if let Some(diag) = diagnose_cookie_stderr(&stderr) {
         return Err(diag);
     }
-    if !out.status.success() {
+    if !status.success() {
         return Err(format!(
             "Stream inspection failed: {}",
             stderr.lines().take(5).collect::<Vec<_>>().join(" | ")
         ));
     }
 
-    let val: Value = serde_json::from_slice(&out.stdout)
+    let val: Value = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| format!("Failed to parse yt-dlp metadata JSON: {}", e))?;
 
     let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")

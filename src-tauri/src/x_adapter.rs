@@ -3,6 +3,7 @@ use crate::db::XMediaItem;
 use crate::engines::resolve_engine_path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::process::Command;
 
@@ -86,11 +87,234 @@ pub fn diagnose_cookie_stderr(stderr: &str) -> Option<String> {
     }
     if lower.contains("429") || lower.contains("rate limit") {
         return Some(
-            "X API rate limit (HTTP 429) reached. MediaVault recommends increasing request delay in Settings and retrying after a short cooldown."
+            "X API rate limit (HTTP 429) reached. MediaDownload recommends increasing request delay in Settings and retrying after a short cooldown."
                 .to_string(),
         );
     }
     None
+}
+
+fn extract_user_profile_fields(obj: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("screen_name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let nick = obj
+        .get("nick")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let avatar = obj
+        .get("profile_image")
+        .or_else(|| obj.get("profile_image_url_https"))
+        .or_else(|| obj.get("profile_image_url"))
+        .or_else(|| obj.get("avatar").and_then(|a| a.get("image_url")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("_normal.", "_400x400."));
+    (name, nick, avatar)
+}
+
+fn to_small_x_image_thumb(media_url: &str) -> String {
+    if media_url.contains("name=orig") {
+        return media_url.replace("name=orig", "name=small");
+    }
+    if media_url.contains("name=large") {
+        return media_url.replace("name=large", "name=small");
+    }
+    if media_url.contains(":orig") {
+        return media_url.replace(":orig", ":small");
+    }
+    if media_url.contains("pbs.twimg.com/media/") && !media_url.contains("name=") {
+        if media_url.contains('?') {
+            return format!("{}&name=small", media_url);
+        }
+        return format!("{}?name=small", media_url);
+    }
+    media_url.to_string()
+}
+
+/// Parses `gallery-dl --dump-json` output (with `extractor.twitter.previews=true`) into
+/// unified `XFetchResult`, binding video preview frames onto video/gif items and extracting avatars cleanly.
+pub fn parse_gallery_dl_x_json(
+    parsed_val: &Value,
+    initial_handle: &str,
+    date_start: Option<&str>,
+    date_end: Option<&str>,
+) -> (String, String, String, Vec<XMediaItem>) {
+    let mut handle = initial_handle.to_string();
+    let mut display_name = handle.clone();
+    let mut avatar_url = String::new();
+    let mut items: Vec<XMediaItem> = Vec::new();
+    let mut video_previews: HashMap<String, String> = HashMap::new(); // tweet_id -> preview image URL
+
+    let Some(arr) = parsed_val.as_array() else {
+        return (handle, display_name, avatar_url, items);
+    };
+
+    for entry in arr {
+        let Some(tuple) = entry.as_array() else { continue };
+        let kind = tuple.first().and_then(|v| v.as_i64()).unwrap_or(0);
+
+        // Tuple [2, dir_meta]: directory-level metadata often holds target `user` profile info
+        if kind == 2 && tuple.len() >= 2 {
+            let meta = &tuple[1];
+            if let Some(user_obj) = meta.get("user").or_else(|| meta.get("author")) {
+                let (u_name, u_nick, u_av) = extract_user_profile_fields(user_obj);
+                if (handle.is_empty() || handle == "unknown") && u_name.is_some() {
+                    handle = u_name.unwrap();
+                }
+                if let Some(n) = u_nick {
+                    display_name = n;
+                }
+                if let Some(av) = u_av {
+                    avatar_url = av;
+                }
+            }
+            continue;
+        }
+
+        // Tuple [3, media_url, file_meta]
+        if kind != 3 || tuple.len() < 3 {
+            continue;
+        }
+        let media_url = tuple[1].as_str().unwrap_or("").to_string();
+        let meta = &tuple[2];
+
+        // Prefer `user` (the timeline owner) over `author` (which may be a retweeted user)
+        for key in ["user", "author"] {
+            if let Some(obj) = meta.get(key) {
+                let (u_name, u_nick, u_av) = extract_user_profile_fields(obj);
+                if (handle.is_empty() || handle == "unknown") && u_name.is_some() {
+                    handle = u_name.unwrap();
+                }
+                if (display_name.is_empty() || display_name == handle || display_name == "unknown") && u_nick.is_some() {
+                    display_name = u_nick.unwrap();
+                }
+                if avatar_url.is_empty() && u_av.is_some() {
+                    avatar_url = u_av.unwrap();
+                }
+            }
+        }
+
+        let tweet_id = meta
+            .get("tweet_id")
+            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
+            .unwrap_or_default();
+
+        let raw_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // Video preview poster emitted when `extractor.twitter.previews=true`: attach to matching video/gif!
+        if raw_type == "preview" {
+            if !tweet_id.is_empty() && !media_url.is_empty() {
+                let thumb = to_small_x_image_thumb(&media_url);
+                video_previews.entry(tweet_id.clone()).or_insert_with(|| thumb.clone());
+                // Backfill any already-pushed video/gif for this tweet_id
+                for existing in items.iter_mut().rev() {
+                    if existing.tweet_id == tweet_id && existing.thumb_url.is_empty() {
+                        existing.thumb_url = thumb.clone();
+                    }
+                }
+            }
+            continue;
+        }
+
+        let num = meta.get("num").and_then(|v| v.as_i64()).unwrap_or(1);
+        let ext = meta
+            .get("extension")
+            .and_then(|v| v.as_str())
+            .unwrap_or("jpg")
+            .to_lowercase();
+        let date_raw = meta.get("date").and_then(|v| v.as_str()).unwrap_or("");
+        let date = date_raw.chars().take(10).collect::<String>();
+
+        if let Some(end) = date_end {
+            if !end.is_empty() && !date.is_empty() && date.as_str() > end {
+                continue;
+            }
+        }
+        if let Some(start) = date_start {
+            if !start.is_empty() && !date.is_empty() && date.as_str() < start {
+                continue;
+            }
+        }
+
+        let media_type = if raw_type == "animated_gif" {
+            "gif"
+        } else if raw_type == "video" || matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v" | "m3u8") || media_url.contains(".m3u8") {
+            "video"
+        } else {
+            "image"
+        };
+
+        let width = meta.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+        let height = meta.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+        let resolution = if width > 0 && height > 0 {
+            format!("{}×{}", width, height)
+        } else {
+            String::new()
+        };
+        let duration_sec = meta
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|f| f.round() as i64)
+            .unwrap_or(0);
+        let title = meta
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        let thumb_url = if media_type == "image" {
+            to_small_x_image_thumb(&media_url)
+        } else {
+            video_previews
+                .get(&tweet_id)
+                .cloned()
+                .or_else(|| {
+                    meta.get("thumbnail")
+                        .or_else(|| meta.get("preview"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default()
+        };
+
+        items.push(XMediaItem {
+            id: format!("{}_{}", tweet_id, num),
+            creator_handle: handle.clone(),
+            tweet_id,
+            media_type: media_type.to_string(),
+            date,
+            title,
+            thumb_url,
+            media_url,
+            resolution,
+            duration_sec,
+            size_bytes: 0,
+            archived: false,
+            metadata_json: meta.to_string(),
+        });
+    }
+
+    // Final pass: ensure any video/gif whose preview appeared later gets its thumb_url & normalized handle
+    for item in &mut items {
+        if item.creator_handle == "unknown" && !handle.is_empty() && handle != "unknown" {
+            item.creator_handle = handle.clone();
+        }
+        if item.thumb_url.is_empty() {
+            if let Some(prev) = video_previews.get(&item.tweet_id) {
+                item.thumb_url = prev.clone();
+            }
+        }
+    }
+
+    (handle, display_name, avatar_url, items)
 }
 
 /// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
@@ -103,8 +327,8 @@ pub async fn fetch_x_creator_media(
     cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<XFetchResult, String> {
     let single_tweet_url = extract_single_tweet_url(&req.input);
-    let handle = normalize_x_handle(&req.input);
-    if handle.is_empty() {
+    let initial_handle = normalize_x_handle(&req.input);
+    if initial_handle.is_empty() {
         return Err("Please enter a valid X username, profile URL, or tweet URL".to_string());
     }
 
@@ -115,7 +339,7 @@ pub async fn fetch_x_creator_media(
     let target_url = if let Some(ref tweet_url) = single_tweet_url {
         tweet_url.clone()
     } else if req.deep_search_mode {
-        let mut q = format!("from:{} filter:media", handle);
+        let mut q = format!("from:{} filter:media", initial_handle);
         if let Some(s) = &req.date_start {
             if !s.is_empty() {
                 q.push_str(&format!(" since:{}", s));
@@ -128,7 +352,7 @@ pub async fn fetch_x_creator_media(
         }
         format!("https://x.com/search?q={}&f=live", urlencoding_simple(&q))
     } else {
-        format!("https://x.com/{}/media", handle)
+        format!("https://x.com/{}/media", initial_handle)
     };
 
     let mut cmd = Command::new(&gdl);
@@ -138,6 +362,9 @@ pub async fn fetch_x_creator_media(
     }
     apply_cookie_args(&mut cmd, settings, runtime_cookie_path);
 
+    // CRITICAL: Enable video/GIF poster previews so video thumbnails are always emitted!
+    cmd.arg("-o").arg("extractor.twitter.previews=true");
+
     // Rate-limit polite delay
     let sleep_sec = (settings.x_request_delay_ms as f64 / 1000.0).max(0.3);
     cmd.arg("-o").arg(format!("extractor.twitter.sleep-request={:.2}", sleep_sec));
@@ -146,17 +373,11 @@ pub async fn fetch_x_creator_media(
         if req.include_retweets {
             cmd.arg("-o").arg("extractor.twitter.retweets=true");
         }
-        let limit = if req.max_items == 0 { 120 } else { req.max_items.min(1500) };
-        cmd.arg("--range").arg(format!("1-{}", limit));
-
-        if !req.deep_search_mode {
-            if let Some(start) = &req.date_start {
-                if let Some((y, m, d)) = parse_ymd(start) {
-                    cmd.arg("--filter")
-                        .arg(format!("date >= datetime({}, {}, {}) or abort()", y, m, d));
-                }
-            }
-        }
+        // Account for extra preview entries when previews=true by scaling --range safely
+        let limit = if req.max_items == 0 { 160 } else { req.max_items.min(1500) };
+        cmd.arg("--range").arg(format!("1-{}", (limit * 2).min(2400)));
+        // Note: Do NOT pass `--filter "date >= ... or abort()"` here because old pinned tweets
+        // appear first in X timelines and trigger premature abort()! Date filtering is applied safely below.
     }
 
     cmd.arg(&target_url)
@@ -218,106 +439,15 @@ pub async fn fetch_x_creator_media(
         }
     })?;
 
-    let mut display_name = handle.clone();
-    let mut avatar_url = String::new();
-    let mut items = Vec::new();
+    let (handle, display_name, avatar_url, mut items) = parse_gallery_dl_x_json(
+        &parsed_val,
+        &initial_handle,
+        req.date_start.as_deref(),
+        req.date_end.as_deref(),
+    );
 
-    if let Some(arr) = parsed_val.as_array() {
-        for entry in arr {
-            // gallery-dl --dump-json emits tuples: [2, dir_meta] or [3, media_url, file_meta]
-            let Some(tuple) = entry.as_array() else { continue };
-            if tuple.len() < 3 || tuple[0].as_i64() != Some(3) {
-                continue;
-            }
-            let media_url = tuple[1].as_str().unwrap_or("").to_string();
-            let meta = &tuple[2];
-
-            if let Some(author) = meta.get("author") {
-                if let Some(n) = author.get("nick").and_then(|v| v.as_str()) {
-                    if !n.is_empty() {
-                        display_name = n.to_string();
-                    }
-                }
-                if let Some(av) = author.get("profile_image").and_then(|v| v.as_str()) {
-                    avatar_url = av.to_string();
-                }
-            }
-
-            let tweet_id = meta
-                .get("tweet_id")
-                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
-                .unwrap_or_default();
-            let num = meta.get("num").and_then(|v| v.as_i64()).unwrap_or(1);
-            let ext = meta.get("extension").and_then(|v| v.as_str()).unwrap_or("jpg").to_lowercase();
-            let date_raw = meta.get("date").and_then(|v| v.as_str()).unwrap_or("");
-            let date = date_raw.chars().take(10).collect::<String>();
-
-            // Apply end date filter client-side
-            if let Some(end) = &req.date_end {
-                if !end.is_empty() && !date.is_empty() && date.as_str() > end.as_str() {
-                    continue;
-                }
-            }
-            if let Some(start) = &req.date_start {
-                if !start.is_empty() && !date.is_empty() && date.as_str() < start.as_str() {
-                    continue;
-                }
-            }
-
-            let media_type = if meta.get("type").and_then(|v| v.as_str()) == Some("animated_gif") {
-                "gif"
-            } else if matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v") {
-                "video"
-            } else {
-                "image"
-            };
-
-            let width = meta.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
-            let height = meta.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-            let resolution = if width > 0 && height > 0 {
-                format!("{}×{}", width, height)
-            } else {
-                String::new()
-            };
-            let duration_sec = meta
-                .get("duration")
-                .and_then(|v| v.as_f64())
-                .map(|f| f.round() as i64)
-                .unwrap_or(0);
-            let title = meta
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-
-            let thumb_url = if media_type == "image" {
-                media_url.replace("name=orig", "name=small")
-            } else {
-                meta.get("thumbnail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-
-            items.push(XMediaItem {
-                id: format!("{}_{}", tweet_id, num),
-                creator_handle: handle.clone(),
-                tweet_id,
-                media_type: media_type.to_string(),
-                date,
-                title,
-                thumb_url,
-                media_url,
-                resolution,
-                duration_sec,
-                size_bytes: 0,
-                archived: false,
-                metadata_json: meta.to_string(),
-            });
-        }
+    if req.max_items > 0 && items.len() > req.max_items {
+        items.truncate(req.max_items);
     }
 
     let warning = if items.is_empty() && !stderr.trim().is_empty() {
@@ -335,16 +465,50 @@ pub async fn fetch_x_creator_media(
     })
 }
 
-fn parse_ymd(date_str: &str) -> Option<(u32, u32, u32)> {
-    let parts: Vec<&str> = date_str.trim().split('-').collect();
-    if parts.len() != 3 {
-        return None;
+/// Probes whether `gallery-dl --cookies-from-browser <browser>` can read cookies without DPAPI/ABE errors.
+pub async fn probe_browser_cookies(
+    browser: &str,
+    settings: &AppSettings,
+    engines_dir: &Path,
+) -> Result<String, String> {
+    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
+        .ok_or_else(|| "gallery-dl is not installed yet. Please install it in Engine Manager first.".to_string())?;
+
+    let mut cmd = Command::new(&gdl);
+    cmd.arg("--dump-json")
+        .arg("--range")
+        .arg("1-1")
+        .arg("--cookies-from-browser")
+        .arg(browser);
+    if !settings.proxy_url.trim().is_empty() {
+        cmd.arg("--proxy").arg(settings.proxy_url.trim());
     }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
+    cmd.arg("https://x.com/X/media");
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to test browser cookies: {}", e))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if let Some(diag) = diagnose_cookie_stderr(&stderr) {
+        return Err(diag);
+    }
+    if out.status.success() {
+        Ok(format!("Successfully read cookies from {}", browser))
+    } else if stderr.to_lowercase().contains("login") || stderr.to_lowercase().contains("401") || stderr.to_lowercase().contains("auth") {
+        Err(format!(
+            "Read {} cookie store, but no active X login session was found. Please click 'Open Browser to Sign In' and sign into x.com first.",
+            browser
+        ))
+    } else {
+        Err(format!(
+            "Browser cookie check failed ({}): {}",
+            browser,
+            stderr.lines().take(3).collect::<Vec<_>>().join(" | ")
+        ))
+    }
 }
 
 fn urlencoding_simple(s: &str) -> String {
@@ -354,6 +518,7 @@ fn urlencoding_simple(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_single_tweet_vs_profile_detection() {
@@ -366,5 +531,46 @@ mod tests {
         assert_eq!(normalize_x_handle("https://x.com/NASA/status/1991021?s=20"), "NASA");
         assert_eq!(normalize_x_handle("@SpaceX"), "SpaceX");
     }
-}
 
+    #[test]
+    fn test_gallery_dl_video_preview_and_avatar_extraction() {
+        let sample = json!([
+            [2, {
+                "user": {
+                    "name": "NASA",
+                    "nick": "NASA Official",
+                    "profile_image": "https://pbs.twimg.com/profile_images/123/abc_normal.jpg"
+                }
+            }],
+            [3, "https://video.twimg.com/ext_tw_video/999/pu/vid/1280x720/clip.mp4", {
+                "tweet_id": 1991021,
+                "num": 1,
+                "type": "video",
+                "extension": "mp4",
+                "date": "2026-12-20 12:00:00",
+                "width": 1280,
+                "height": 720,
+                "duration": 14.2,
+                "content": "Artemis launch"
+            }],
+            [3, "https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/poster.jpg?name=orig", {
+                "tweet_id": 1991021,
+                "num": 2,
+                "type": "preview",
+                "extension": "jpg",
+                "date": "2026-12-20 12:00:00"
+            }]
+        ]);
+
+        let (handle, display_name, avatar, items) = parse_gallery_dl_x_json(&sample, "unknown", None, None);
+        assert_eq!(handle, "NASA");
+        assert_eq!(display_name, "NASA Official");
+        assert_eq!(avatar, "https://pbs.twimg.com/profile_images/123/abc_400x400.jpg");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_type, "video");
+        assert_eq!(
+            items[0].thumb_url,
+            "https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/poster.jpg?name=small"
+        );
+    }
+}
