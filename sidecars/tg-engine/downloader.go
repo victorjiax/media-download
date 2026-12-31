@@ -15,6 +15,7 @@ import (
 
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 const tgChunkSize int64 = 512 * 1024 // 512 KB aligned MTProto chunk size
@@ -62,9 +63,10 @@ func saveResumeState(path string, st *resumeState) {
 }
 
 // DownloadMedia refreshes file_reference before downloading, resumes already-downloaded 512KB chunks
-// from `.part` + `.mvresume`, respects optional bandwidth rate limits, and atomically renames on completion.
+// from `.part` + `.mvresume`, handles FILE_MIGRATE cross-DC redirects & chunk retries,
+// respects optional bandwidth rate limits, and atomically renames on completion.
 func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) error {
-	_, api, err := m.ensureReady()
+	client, api, err := m.ensureReady()
 	if err != nil {
 		return err
 	}
@@ -179,7 +181,7 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 		}
 	}()
 
-	// Multi-worker parallel chunk fetch with true chunk-level resume & optional rate limit
+	// Multi-worker parallel chunk fetch with true chunk-level resume, DC migration, retries & rate limit
 	jobs := make(chan int, len(pending))
 	for _, idx := range pending {
 		jobs <- idx
@@ -191,11 +193,21 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 		stateMu  sync.Mutex
 		rateMu   sync.Mutex
 		rateNext = time.Now()
+		dcMu     sync.Mutex
+		activeDC = api
+		dcCloser io.Closer
 		firstErr error
 		errOnce  sync.Once
 	)
 	workCtx, workCancel := context.WithCancel(ctx)
 	defer workCancel()
+	defer func() {
+		dcMu.Lock()
+		if dcCloser != nil {
+			_ = dcCloser.Close()
+		}
+		dcMu.Unlock()
+	}()
 
 	workerCount := p.Workers
 	if workerCount > len(pending) && len(pending) > 0 {
@@ -203,6 +215,27 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 	}
 	if workerCount == 0 {
 		workerCount = 1
+	}
+
+	getAPI := func() *tg.Client {
+		dcMu.Lock()
+		defer dcMu.Unlock()
+		return activeDC
+	}
+
+	migrateDC := func(dcID int) (*tg.Client, error) {
+		dcMu.Lock()
+		defer dcMu.Unlock()
+		if dcCloser != nil {
+			return activeDC, nil
+		}
+		inv, err := client.DC(workCtx, dcID, int64(workerCount))
+		if err != nil {
+			return nil, fmt.Errorf("connect to DC %d failed: %w", dcID, err)
+		}
+		dcCloser = inv
+		activeDC = tg.NewClient(inv)
+		return activeDC, nil
 	}
 
 	for w := 0; w < workerCount; w++ {
@@ -236,11 +269,52 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 					}
 				}
 
-				res, err := api.UploadGetFile(workCtx, &tg.UploadGetFileRequest{
-					Location: loc,
-					Offset:   offset,
-					Limit:    limit,
-				})
+				var (
+					res tg.UploadFileClass
+					err error
+				)
+				for attempt := 0; attempt < 4; attempt++ {
+					if workCtx.Err() != nil {
+						return
+					}
+					curAPI := getAPI()
+					res, err = curAPI.UploadGetFile(workCtx, &tg.UploadGetFileRequest{
+						Location: loc,
+						Offset:   offset,
+						Limit:    limit,
+					})
+					if err == nil {
+						break
+					}
+					// Handle FILE_MIGRATE_X transparently by opening target DC connection pool
+					if rpcErr, ok := tgerr.As(err); ok && rpcErr.Type == "FILE_MIGRATE" && rpcErr.Argument > 0 {
+						if _, mErr := migrateDC(rpcErr.Argument); mErr != nil {
+							err = mErr
+							break
+						}
+						continue
+					}
+					// Handle FLOOD_WAIT_X directly on migrated DC invokers
+					if wait, ok := tgerr.AsFloodWait(err); ok && wait <= 45*time.Second {
+						select {
+						case <-time.After(wait + 500*time.Millisecond):
+						case <-workCtx.Done():
+							return
+						}
+						continue
+					}
+					if errors.Is(err, context.Canceled) {
+						break
+					}
+					// Transient network/timeout backoff retry
+					backoff := time.Duration(attempt+1) * 700 * time.Millisecond
+					select {
+					case <-time.After(backoff):
+					case <-workCtx.Done():
+						return
+					}
+				}
+
 				if err != nil {
 					errOnce.Do(func() {
 						firstErr = err

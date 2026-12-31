@@ -24,6 +24,7 @@ pub struct AppState {
     pub tg: Arc<TgSidecar>,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub runtime_logs: Mutex<Vec<String>>,
+    pub x_fetch_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl AppState {
@@ -129,10 +130,10 @@ pub async fn get_engine_status(state: State<'_, AppState>) -> Result<EngineStatu
 }
 
 #[tauri::command]
-pub async fn install_engine(state: State<'_, AppState>, engine_name: String) -> Result<String, String> {
+pub async fn install_engine(app: AppHandle, state: State<'_, AppState>, engine_name: String) -> Result<String, String> {
     let settings = state.current_settings();
     state.log_line(&format!("Downloading official engine binary: {}", engine_name));
-    let sha = download_managed_engine(&engine_name, &settings.proxy_url, &state.paths.engines_dir).await?;
+    let sha = download_managed_engine(&app, &engine_name, &settings.proxy_url, &state.paths.engines_dir).await?;
     state.log_line(&format!("Installed {} (SHA-256: {})", engine_name, &sha[..16]));
     Ok(sha)
 }
@@ -157,12 +158,42 @@ pub async fn test_proxy(proxy_url: String) -> Result<u128, String> {
 pub async fn fetch_x_media(state: State<'_, AppState>, req: XFetchRequest) -> Result<XFetchResult, String> {
     let settings = state.current_settings();
     state.log_line(&format!("Fetching X creator media: {}", req.input));
-    let res = fetch_x_creator_media(&req, &settings, &state.paths.engines_dir, &state.paths.runtime_cookie_path).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = state.x_fetch_cancel.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            let _ = prev.send(());
+        }
+        *guard = Some(tx);
+    }
+    let res = fetch_x_creator_media(
+        &req,
+        &settings,
+        &state.paths.engines_dir,
+        &state.paths.runtime_cookie_path,
+        Some(rx),
+    )
+    .await;
+    if let Ok(mut guard) = state.x_fetch_cancel.lock() {
+        *guard = None;
+    }
+    let res = res?;
     state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url)?;
     if !res.items.is_empty() {
         state.db.save_x_media_items(&res.items)?;
     }
     Ok(res)
+}
+
+#[tauri::command]
+pub fn cancel_x_fetch(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.x_fetch_cancel.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+            state.log_line("Canceled active X creator fetch");
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -216,9 +247,10 @@ fn build_tg_cfg(state: &AppState) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn tg_auth_status(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    if let Ok(cfg) = build_tg_cfg(&state) {
-        let _ = state.tg.call(&app, &state.paths.engines_dir, "connect", cfg).await;
-    }
+    let Ok(cfg) = build_tg_cfg(&state) else {
+        return Ok(json!({ "authorized": false }));
+    };
+    let _ = state.tg.call(&app, &state.paths.engines_dir, "connect", cfg).await;
     state
         .tg
         .call(&app, &state.paths.engines_dir, "auth_status", json!({}))
@@ -474,6 +506,7 @@ pub async fn sync_subscription(
             &settings,
             &state.paths.engines_dir,
             &state.paths.runtime_cookie_path,
+            None,
         )
         .await?;
         let mut newest = sub.last_cursor.clone();
@@ -694,8 +727,10 @@ pub fn trigger_power_action(action: String) -> Result<(), String> {
         "sleep" => {
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("rundll32.exe")
                     .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                    .creation_flags(0x08000000)
                     .spawn();
             }
             Ok(())
@@ -703,9 +738,22 @@ pub fn trigger_power_action(action: String) -> Result<(), String> {
         "shutdown" => {
             #[cfg(windows)]
             {
-                // 60-second grace timer so user can still cancel via `shutdown /a`
+                use std::os::windows::process::CommandExt;
+                // 60-second grace timer so user can still cancel via UI button or `shutdown /a`
                 let _ = std::process::Command::new("shutdown")
                     .args(["/s", "/t", "60"])
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+            Ok(())
+        }
+        "cancel_shutdown" => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("shutdown")
+                    .args(["/a"])
+                    .creation_flags(0x08000000)
                     .spawn();
             }
             Ok(())

@@ -30,6 +30,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust Cargo Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
       - name: Install Frontend Dependencies
         run: npm ci
 
@@ -45,8 +50,18 @@ jobs:
       - name: Package Portable Light & Full Offline Bundles
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
           $version = (Get-Content package.json | ConvertFrom-Json).version
           New-Item -ItemType Directory -Force -Path release_dist | Out-Null
+
+          function Assert-WindowsExe([string]$Path, [long]$MinBytes = 500000) {
+            if (!(Test-Path $Path)) { throw "Missing executable: $Path" }
+            $item = Get-Item $Path
+            if ($item.Length -lt $MinBytes) { throw "Executable too small ($($item.Length) bytes): $Path" }
+            $hdr = [System.IO.File]::ReadAllBytes($Path)[0..1]
+            if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { throw "Invalid PE executable header (not MZ): $Path" }
+          }
 
           # 1. Copy NSIS Setup EXE
           Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
@@ -69,11 +84,34 @@ jobs:
           New-Item -ItemType Directory -Force -Path $engDir | Out-Null
 
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$engDir/yt-dlp.exe"
-          Invoke-WebRequest -Uri "https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.exe" -OutFile "$engDir/gallery-dl.exe"
+          Assert-WindowsExe "$engDir/yt-dlp.exe"
+
+          # Official gallery-dl Windows builds (mikf/gallery-dl moved GitHub binaries to gdl-org/builds & Codeberg)
+          $gdlUrls = @(
+            "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_windows.exe",
+            "https://codeberg.org/mikf/gallery-dl/releases/latest/download/gallery-dl.exe"
+          )
+          $gdlOk = $false
+          foreach ($u in $gdlUrls) {
+            try {
+              Write-Host "Downloading gallery-dl from $u ..."
+              Invoke-WebRequest -Uri $u -OutFile "$engDir/gallery-dl.exe"
+              Assert-WindowsExe "$engDir/gallery-dl.exe"
+              $gdlOk = $true
+              break
+            } catch {
+              Write-Warning "Failed from $u : $_"
+            }
+          }
+          if (-not $gdlOk) { throw "Failed to download valid gallery-dl.exe from all official mirrors" }
+
           Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
           $ffBin = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           Copy-Item $ffBin.FullName "$engDir/ffmpeg.exe"
+          Assert-WindowsExe "$engDir/ffmpeg.exe"
+          $ffprobeBin = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if ($ffprobeBin) { Copy-Item $ffprobeBin.FullName "$engDir/ffprobe.exe" }
 
           Compress-Archive -Path "$fullDir/*" -DestinationPath "release_dist/MediaVault_${version}_x64_portable_full_offline.zip" -Force
 

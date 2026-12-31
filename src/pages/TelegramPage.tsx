@@ -510,7 +510,7 @@ export function TelegramPage({
                     <div
                       key={key}
                       onClick={() => toggleMsg(m)}
-                      className={`flex items-center justify-between gap-3 p-3 rounded-lg bg-bg border cursor-pointer transition ${
+                      className={`flex items-center justify-between gap-3 p-2.5 rounded-lg bg-bg border cursor-pointer transition ${
                         checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
                       }`}
                     >
@@ -522,6 +522,19 @@ export function TelegramPage({
                           onChange={() => toggleMsg(m)}
                           className="w-4 h-4 accent-primary shrink-0"
                         />
+                        <div className="w-12 h-9 rounded-md bg-secondary/60 border border-border overflow-hidden flex items-center justify-center shrink-0">
+                          {m.thumb_base64 ? (
+                            <img
+                              src={m.thumb_base64}
+                              alt={m.file_name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : m.media_type === "photo" ? (
+                            <ImageIcon className="w-4 h-4 text-muted" />
+                          ) : (
+                            <Film className="w-4 h-4 text-muted" />
+                          )}
+                        </div>
                         <div className="min-w-0">
                           <div className="text-xs font-medium truncate">{m.file_name}</div>
                           <div className="text-[11px] text-muted mt-0.5 truncate">
@@ -553,23 +566,29 @@ export function TelegramPage({
                         checked ? "border-primary ring-2 ring-primary/30" : "border-border"
                       }`}
                     >
-                      <div className="relative aspect-video bg-secondary/50 flex items-center justify-center">
+                      <div className="relative aspect-video bg-secondary/50 flex items-center justify-center overflow-hidden">
+                        {m.thumb_base64 ? (
+                          <img
+                            src={m.thumb_base64}
+                            alt={m.file_name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : m.media_type === "photo" ? (
+                          <ImageIcon className="w-7 h-7 text-muted" />
+                        ) : (
+                          <Film className="w-7 h-7 text-muted" />
+                        )}
                         <input
                           type="checkbox"
                           checked={checked}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleMsg(m)}
-                          className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer"
+                          className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer z-10"
                         />
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2">
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2 z-10">
                           {m.media_type.toUpperCase()}
                         </span>
-                        {m.media_type === "photo" ? (
-                          <ImageIcon className="w-7 h-7 text-muted" />
-                        ) : (
-                          <Film className="w-7 h-7 text-muted" />
-                        )}
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-bg/85 border border-border absolute bottom-2 right-2">
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-bg/85 border border-border absolute bottom-2 right-2 z-10">
                           {dur ? `${dur} · ` : ""}
                           {formatBytes(m.size_bytes)}
                         </span>

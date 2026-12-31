@@ -175,6 +175,7 @@ export interface TgMediaMessage {
   caption?: string;
   grouped_id?: number;
   has_thumb: boolean;
+  thumb_base64?: string;
 }
 
 export interface GuestPreviewResult {

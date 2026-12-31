@@ -24,29 +24,43 @@ pub struct GuestPreviewResult {
 }
 
 struct RunningSidecar {
-    #[allow(dead_code)]
     child: Child,
     stdin: ChildStdin,
 }
 
 /// Manages the persistent Go `tg-engine` MTProto sidecar over NDJSON stdin/stdout.
 pub struct TgSidecar {
-    process: Mutex<Option<RunningSidecar>>,
+    process: Arc<Mutex<Option<RunningSidecar>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>,
 }
 
 impl TgSidecar {
     pub fn new() -> Self {
         Self {
-            process: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Cleanly terminates any running `tg-engine` process (called on application exit).
+    pub async fn shutdown(&self) {
+        let mut guard = self.process.lock().await;
+        if let Some(mut running) = guard.take() {
+            let _ = running.stdin.shutdown().await;
+            let _ = running.child.kill().await;
         }
     }
 
     async fn ensure_started(&self, app: &AppHandle, engines_dir: &Path) -> Result<(), String> {
         let mut guard = self.process.lock().await;
-        if guard.is_some() {
-            return Ok(());
+        if let Some(ref mut running) = *guard {
+            // Verify process is still alive before reusing it
+            match running.child.try_wait() {
+                Ok(None) => return Ok(()),
+                _ => {
+                    *guard = None;
+                }
+            }
         }
 
         let bin = resolve_engine_path("tg-engine", "", engines_dir)
@@ -55,7 +69,7 @@ impl TgSidecar {
         let mut cmd = Command::new(&bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
 
@@ -65,8 +79,23 @@ impl TgSidecar {
 
         let stdin = child.stdin.take().ok_or("tg-engine stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("tg-engine stdout unavailable")?;
+        let stderr = child.stderr.take();
+
+        if let Some(err_stream) = stderr {
+            let app_err = app.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = app_err.emit("tg:stderr", trimmed.to_string());
+                    }
+                }
+            });
+        }
 
         let pending_map = Arc::clone(&self.pending);
+        let process_ref = Arc::clone(&self.process);
         let app_clone = app.clone();
 
         tokio::spawn(async move {
@@ -99,7 +128,8 @@ impl TgSidecar {
                     }
                 }
             }
-            // Sidecar exited: fail all pending RPCs cleanly
+            // Sidecar exited: clear cached handle so next call cleanly respawns, and fail pending RPCs
+            *process_ref.lock().await = None;
             let mut map = pending_map.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err("tg-engine process exited unexpectedly".to_string()));
@@ -133,10 +163,12 @@ impl TgSidecar {
         {
             let mut guard = self.process.lock().await;
             let Some(ref mut proc_handle) = *guard else {
+                self.pending.lock().await.remove(&req_id);
                 return Err("tg-engine is not running".to_string());
             };
             if let Err(e) = proc_handle.stdin.write_all(line.as_bytes()).await {
                 *guard = None;
+                self.pending.lock().await.remove(&req_id);
                 return Err(format!("Write to tg-engine failed: {}", e));
             }
             let _ = proc_handle.stdin.flush().await;

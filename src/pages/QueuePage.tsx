@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { FolderOpen, Pause, Play, RotateCcw, Search, Square, Trash2 } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n";
-import { api, formatBytes, formatSpeed, isTauriRuntime } from "../lib/api";
+import { api, formatBytes, formatEta, formatSpeed, isTauriRuntime } from "../lib/api";
 import type { DownloadTaskRecord } from "../types";
 
 interface Props {
@@ -162,6 +162,8 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
         <div className="space-y-2.5">
           {visibleTasks.map((task) => {
             const statusText = t.queue.status[task.status] || task.status;
+            const remainingBytes = Math.max(0, (task.sizeBytes || 0) - (task.downloadedBytes || 0));
+            const eta = task.status === "running" ? formatEta(remainingBytes, task.speedBps) : "";
             return (
               <div key={task.id} className="bg-card border border-border rounded-xl p-3.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -185,7 +187,11 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
                       {task.status === "running" ? formatSpeed(task.speedBps) : statusText}
                     </span>
                     <span className="text-muted">
-                      {task.sizeBytes > 0 ? formatBytes(task.sizeBytes) : `${task.progress.toFixed(0)}%`}
+                      {task.status === "running" && task.sizeBytes > 0
+                        ? `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.sizeBytes)} (${task.progress.toFixed(0)}%)${eta ? ` · ${eta}` : ""}`
+                        : task.sizeBytes > 0
+                        ? formatBytes(task.sizeBytes)
+                        : `${task.progress.toFixed(0)}%`}
                     </span>
 
                     {task.status === "running" && task.isLivestream && (

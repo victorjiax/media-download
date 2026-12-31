@@ -24,13 +24,22 @@ export function isTauriRuntime(): boolean {
 
 /** Routes remote X/Web thumbnail URLs through the Rust mvproxy custom protocol so in-app proxies always apply.
  *  Uses `http://mvproxy.localhost` on Windows WebView2 and `mvproxy://localhost` on macOS/Linux WKWebView. */
+function mvProxyBase(): string {
+  const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+  return isWin ? "http://mvproxy.localhost" : "mvproxy://localhost";
+}
+
 export function proxyThumbUrl(rawUrl: string): string {
   if (!rawUrl) return "";
   if (rawUrl.startsWith("data:")) return rawUrl;
   if (!isTauriRuntime()) return rawUrl;
-  const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
-  const base = isWin ? "http://mvproxy.localhost" : "mvproxy://localhost";
-  return `${base}/thumb?url=${encodeURIComponent(rawUrl)}`;
+  return `${mvProxyBase()}/thumb?url=${encodeURIComponent(rawUrl)}`;
+}
+
+/** Serves a verified SQLite-archived local media file for Vault thumbnails & Lightbox playback. */
+export function localMediaUrl(localPath: string): string {
+  if (!localPath || !isTauriRuntime()) return "";
+  return `${mvProxyBase()}/local?local=${encodeURIComponent(localPath)}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -48,6 +57,18 @@ export function formatBytes(bytes: number): string {
 export function formatSpeed(bps: number): string {
   if (!bps || bps <= 0) return "0 B/s";
   return `${formatBytes(bps)}/s`;
+}
+
+export function formatEta(remainingBytes: number, speedBps: number): string {
+  if (!speedBps || speedBps <= 0 || !remainingBytes || remainingBytes <= 0) return "";
+  const secs = Math.ceil(remainingBytes / speedBps);
+  if (secs > 86400) return ">1d";
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
 }
 
 export function formatDuration(sec?: number): string {
@@ -80,6 +101,7 @@ export const api = {
     deepSearchMode: boolean;
     maxItems: number;
   }) => invoke<XFetchResult>("fetch_x_media", { req }),
+  cancelXFetch: () => invoke<void>("cancel_x_fetch"),
   listXCreators: () => invoke<XCreatorHistory[]>("list_x_creators"),
   listXMediaCache: (handle?: string) => invoke<XMediaItem[]>("list_x_media_cache", { handle }),
   removeXCreator: (handle: string) => invoke<void>("remove_x_creator", { handle }),

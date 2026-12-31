@@ -15,12 +15,87 @@ use config::{load_secret_file, AppPaths, AppSettings};
 use db::Database;
 use scheduler::DownloadScheduler;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 use tg_adapter::TgSidecar;
+
+fn serve_local_archived_media(
+    local_path: &str,
+    range_header: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
+    let path = PathBuf::from(local_path);
+    let Ok(mut file) = fs::File::open(&path) else {
+        return tauri::http::Response::builder()
+            .status(404)
+            .body(Vec::new())
+            .unwrap();
+    };
+    let Ok(meta) = file.metadata() else {
+        return tauri::http::Response::builder()
+            .status(500)
+            .body(Vec::new())
+            .unwrap();
+    };
+    let total_len = meta.len();
+    let mime = proxy_media::guess_local_media_mime(&path);
+
+    // Support HTTP Range requests so HTML5 <video> scrubbing in Vault Lightbox works smoothly
+    if let Some(range) = range_header.and_then(|r| r.strip_prefix("bytes=")) {
+        let mut parts = range.split('-');
+        let start = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let max_chunk: u64 = 4 * 1024 * 1024; // 4 MiB chunk per range request
+        let requested_end = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| (start + max_chunk - 1).min(total_len.saturating_sub(1)));
+        let end = requested_end.min(total_len.saturating_sub(1));
+        if start <= end && start < total_len {
+            let chunk_len = (end - start + 1).min(max_chunk);
+            let actual_end = start + chunk_len - 1;
+            let mut buf = vec![0u8; chunk_len as usize];
+            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                return tauri::http::Response::builder()
+                    .status(206)
+                    .header("Content-Type", mime)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Range", format!("bytes {}-{}/{}", start, actual_end, total_len))
+                    .header("Content-Length", chunk_len.to_string())
+                    .body(buf)
+                    .unwrap();
+            }
+        }
+    }
+
+    // Cap non-range direct read at 25 MiB (sufficient for all high-res images/GIFs)
+    if total_len > 25 * 1024 * 1024 {
+        return tauri::http::Response::builder()
+            .status(416)
+            .header("Accept-Ranges", "bytes")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    let mut buf = Vec::with_capacity(total_len as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return tauri::http::Response::builder()
+            .status(500)
+            .body(Vec::new())
+            .unwrap();
+    }
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Cache-Control", "private, max-age=3600")
+        .body(buf)
+        .unwrap()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -41,18 +116,22 @@ pub fn run() {
 
     let clipboard_enabled = Arc::new(AtomicBool::new(settings.clipboard_watch));
     let max_conc = settings.max_concurrent_downloads as usize;
+    let tg_sidecar = Arc::new(TgSidecar::new());
+    let tg_for_exit = Arc::clone(&tg_sidecar);
+    let cookie_path_for_exit = paths.runtime_cookie_path.clone();
 
     let app_state = AppState {
         paths: Arc::clone(&paths),
         db: Arc::clone(&db),
         settings: Mutex::new(settings),
         scheduler: DownloadScheduler::new(max_conc),
-        tg: Arc::new(TgSidecar::new()),
+        tg: tg_sidecar,
         clipboard_enabled: Arc::clone(&clipboard_enabled),
         runtime_logs: Mutex::new(vec!["MediaVault core initialized".to_string()]),
+        x_fetch_cancel: Mutex::new(None),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -65,12 +144,43 @@ pub fn run() {
         }))
         .manage(app_state)
         .register_asynchronous_uri_scheme_protocol("mvproxy", |ctx, request, responder| {
-            // Routes remote X/Web thumbnail requests through MediaVault's configured HTTP/SOCKS5 proxy + disk cache
+            // 1) `?local=<path>` serves verified SQLite-archived local Vault media (with HTTP Range for video)
+            // 2) `?url=<http(s)>` routes remote X/Web thumbnail requests through proxy + SSRF guard + disk cache
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
+            let range_hdr = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
             tauri::async_runtime::spawn(async move {
-                let target_url = url::Url::parse(&uri)
-                    .ok()
+                let parsed_uri = url::Url::parse(&uri).ok();
+                let local_path = parsed_uri.as_ref().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "local")
+                        .map(|(_, v)| v.to_string())
+                });
+
+                let state = app.state::<AppState>();
+
+                if let Some(lp) = local_path {
+                    // Strict whitelist: only files recorded in media_archive can be read
+                    if !state.db.is_archived_local_path(&lp) {
+                        let resp = tauri::http::Response::builder()
+                            .status(403)
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    }
+                    let resp = serve_local_archived_media(&lp, range_hdr.as_deref());
+                    responder.respond(resp);
+                    return;
+                }
+
+                let target_url = parsed_uri
+                    .as_ref()
                     .and_then(|u| {
                         u.query_pairs()
                             .find(|(k, _)| k == "url")
@@ -78,7 +188,7 @@ pub fn run() {
                     })
                     .unwrap_or_default();
 
-                if !(target_url.starts_with("http://") || target_url.starts_with("https://")) {
+                if proxy_media::validate_public_http_url(&target_url).is_err() {
                     let resp = tauri::http::Response::builder()
                         .status(400)
                         .body(Vec::new())
@@ -87,7 +197,6 @@ pub fn run() {
                     return;
                 }
 
-                let state = app.state::<AppState>();
                 let proxy_url = state.current_settings().proxy_url;
                 let cache_dir = state.paths.cache_dir.clone();
 
@@ -177,6 +286,7 @@ pub fn run() {
             commands::install_engine,
             commands::test_proxy,
             commands::fetch_x_media,
+            commands::cancel_x_fetch,
             commands::list_x_creators,
             commands::list_x_media_cache,
             commands::remove_x_creator,
@@ -210,6 +320,15 @@ pub fn run() {
             commands::trigger_power_action,
             commands::export_sanitized_logs,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MediaVault");
+        .build(tauri::generate_context!())
+        .expect("error while building MediaVault");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            // Wipe decrypted runtime cookie file (encrypted copy stays safely in secrets_dir)
+            let _ = fs::remove_file(&cookie_path_for_exit);
+            // Terminate Go tg-engine sidecar cleanly so no orphan process lingers on Windows
+            tauri::async_runtime::block_on(tg_for_exit.shutdown());
+        }
+    });
 }

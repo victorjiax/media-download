@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  ChevronLeft,
+  ChevronRight,
   Download,
   ExternalLink,
   Eye,
@@ -11,6 +13,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  Square,
   Trash2,
   X as XIcon,
 } from "lucide-react";
@@ -60,6 +63,7 @@ export function XPage({
   const [showBatch, setShowBatch] = useState(false);
   const [batchText, setBatchText] = useState("");
   const [loading, setLoading] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(60);
   const lastClickedIdxRef = useRef<number | null>(null);
 
   const changeViewMode = (mode: "grid" | "list") => {
@@ -91,17 +95,6 @@ export function XPage({
       onConsumePrefill?.();
     }
   }, [prefillUrl, onConsumePrefill]);
-
-  // Escape key closes lightbox modal
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && previewItem) {
-        setPreviewItem(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [previewItem]);
 
   // Auto-reset two-step confirm buttons after 3 seconds
   useEffect(() => {
@@ -136,6 +129,33 @@ export function XPage({
       return true;
     });
   }, [mediaItems, activeCreator, mediaType, dateStart, dateEnd, skipArchived]);
+
+  const visibleMedia = useMemo(
+    () => filteredMedia.slice(0, visibleCount),
+    [filteredMedia, visibleCount]
+  );
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [activeCreator, mediaType, dateStart, dateEnd, skipArchived]);
+
+  // Keyboard navigation in Lightbox (Esc, ArrowLeft, ArrowRight)
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewItem(null);
+      } else if (e.key === "ArrowLeft") {
+        const idx = filteredMedia.findIndex((m) => m.id === previewItem.id);
+        if (idx > 0) setPreviewItem(filteredMedia[idx - 1]);
+      } else if (e.key === "ArrowRight") {
+        const idx = filteredMedia.findIndex((m) => m.id === previewItem.id);
+        if (idx >= 0 && idx < filteredMedia.length - 1) setPreviewItem(filteredMedia[idx + 1]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewItem, filteredMedia]);
 
   const handleFetch = async () => {
     if (!inputVal.trim()) return;
@@ -416,6 +436,15 @@ export function XPage({
                 <Search className="w-4 h-4" />
                 <span>{loading ? t.x.fetching : t.x.fetchPreview}</span>
               </button>
+              {loading && (
+                <button
+                  onClick={() => api.cancelXFetch().catch(() => {})}
+                  className="px-3 py-2 rounded-lg bg-error/15 border border-error/40 text-error text-xs font-medium hover:bg-error/25 cursor-pointer flex items-center gap-1"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>{settings.language === "zh" ? "停止抓取" : "Cancel"}</span>
+                </button>
+              )}
               <button
                 onClick={() => enqueueItems(filteredMedia)}
                 className="px-3.5 py-2 rounded-lg bg-secondary border border-border text-sm font-medium hover:border-primary cursor-pointer flex items-center gap-1.5"
@@ -654,87 +683,99 @@ export function XPage({
             <div className="text-xs text-muted">{t.x.emptyListHint}</div>
           </div>
         ) : viewMode === "grid" ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 select-none">
-            {filteredMedia.map((item, idx) => {
-              const checked = selectedIds.has(item.id);
-              const dur = formatDuration(item.durationSec);
-              const thumbBroken = failedThumbs.has(item.id);
-              return (
-                <div
-                  key={item.id}
-                  onClick={(e) => handleCardClick(item, idx, e.shiftKey)}
-                  className={`group rounded-xl bg-card border overflow-hidden cursor-pointer transition hover:border-primary ${
-                    checked ? "border-primary ring-2 ring-primary/30" : "border-border"
-                  }`}
-                >
-                  <div className="relative aspect-video bg-bg flex items-center justify-center overflow-hidden">
-                    {item.thumbUrl && !thumbBroken ? (
-                      <img
-                        src={proxyThumbUrl(item.thumbUrl)}
-                        alt={item.title}
-                        loading="lazy"
-                        onError={() => setFailedThumbs((prev) => new Set(prev).add(item.id))}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : item.mediaType === "image" ? (
-                      <ImageIcon className="w-7 h-7 text-muted" />
-                    ) : (
-                      <Film className="w-7 h-7 text-muted" />
-                    )}
-                    <div className="absolute top-2 left-2 flex items-center gap-1.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => handleCardClick(item, idx, false)}
-                        className="w-4 h-4 accent-primary cursor-pointer"
-                      />
-                      <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-bg/85 border border-border">
-                        {item.mediaType.toUpperCase()}
-                      </span>
-                    </div>
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 select-none">
+              {visibleMedia.map((item, idx) => {
+                const checked = selectedIds.has(item.id);
+                const dur = formatDuration(item.durationSec);
+                const thumbBroken = failedThumbs.has(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    onClick={(e) => handleCardClick(item, idx, e.shiftKey)}
+                    className={`group rounded-xl bg-card border overflow-hidden cursor-pointer transition hover:border-primary ${
+                      checked ? "border-primary ring-2 ring-primary/30" : "border-border"
+                    }`}
+                  >
+                    <div className="relative aspect-video bg-bg flex items-center justify-center overflow-hidden">
+                      {item.thumbUrl && !thumbBroken ? (
+                        <img
+                          src={proxyThumbUrl(item.thumbUrl)}
+                          alt={item.title}
+                          loading="lazy"
+                          onError={() => setFailedThumbs((prev) => new Set(prev).add(item.id))}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : item.mediaType === "image" ? (
+                        <ImageIcon className="w-7 h-7 text-muted" />
+                      ) : (
+                        <Film className="w-7 h-7 text-muted" />
+                      )}
+                      <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => handleCardClick(item, idx, false)}
+                          className="w-4 h-4 accent-primary cursor-pointer"
+                        />
+                        <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-bg/85 border border-border">
+                          {item.mediaType.toUpperCase()}
+                        </span>
+                      </div>
 
-                    <div className="absolute top-2 right-2 flex items-center gap-1">
-                      {item.archived && (
-                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-success/20 text-success font-medium">
-                          {t.x.archivedTag}
+                      <div className="absolute top-2 right-2 flex items-center gap-1">
+                        {item.archived && (
+                          <span className="px-1.5 py-0.5 rounded text-[11px] bg-success/20 text-success font-medium">
+                            {t.x.archivedTag}
+                          </span>
+                        )}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewItem(item);
+                          }}
+                          title="Preview"
+                          className="p-1 rounded-md bg-bg/85 border border-border text-fg opacity-80 group-hover:opacity-100 hover:border-primary cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {(dur || item.resolution) && (
+                        <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded text-[11px] font-mono bg-bg/85 border border-border">
+                          {dur ? `${dur}${item.resolution ? " · " : ""}` : ""}
+                          {item.resolution}
                         </span>
                       )}
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPreviewItem(item);
-                        }}
-                        title="Preview"
-                        className="p-1 rounded-md bg-bg/85 border border-border text-fg opacity-80 group-hover:opacity-100 hover:border-primary cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                      </button>
                     </div>
-
-                    {(dur || item.resolution) && (
-                      <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded text-[11px] font-mono bg-bg/85 border border-border">
-                        {dur ? `${dur}${item.resolution ? " · " : ""}` : ""}
-                        {item.resolution}
-                      </span>
-                    )}
-                  </div>
-                  <div className="p-3 space-y-1">
-                    <div className="text-xs font-medium truncate">
-                      {item.title || `@${item.creatorHandle} #${item.tweetId}`}
-                    </div>
-                    <div className="flex justify-between text-[11px] text-muted font-mono">
-                      <span>@{item.creatorHandle}</span>
-                      <span>{item.date}</span>
+                    <div className="p-3 space-y-1">
+                      <div className="text-xs font-medium truncate">
+                        {item.title || `@${item.creatorHandle} #${item.tweetId}`}
+                      </div>
+                      <div className="flex justify-between text-[11px] text-muted font-mono">
+                        <span>@{item.creatorHandle}</span>
+                        <span>{item.date}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+            {filteredMedia.length > visibleCount && (
+              <button
+                onClick={() => setVisibleCount((c) => c + 60)}
+                className="w-full py-2 rounded-lg bg-card border border-border hover:border-primary text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              >
+                {settings.language === "zh"
+                  ? `加载更多（已显示 ${visibleMedia.length} / ${filteredMedia.length}）`
+                  : `Load more (${visibleMedia.length} / ${filteredMedia.length})`}
+              </button>
+            )}
           </div>
         ) : (
-          <div className="space-y-1.5 select-none">
-            {filteredMedia.map((item, idx) => {
+          <div className="space-y-2 select-none">
+            {visibleMedia.map((item, idx) => {
               const checked = selectedIds.has(item.id);
               const dur = formatDuration(item.durationSec);
               const thumbBroken = failedThumbs.has(item.id);
@@ -742,7 +783,7 @@ export function XPage({
                 <div
                   key={item.id}
                   onClick={(e) => handleCardClick(item, idx, e.shiftKey)}
-                  className={`group flex items-center justify-between gap-3 p-2.5 rounded-xl bg-card border cursor-pointer transition hover:border-primary ${
+                  className={`flex items-center justify-between gap-3 p-2.5 rounded-xl bg-card border cursor-pointer transition hover:border-primary ${
                     checked ? "border-primary bg-primary/5" : "border-border"
                   }`}
                 >
@@ -754,7 +795,7 @@ export function XPage({
                       onChange={() => handleCardClick(item, idx, false)}
                       className="w-4 h-4 accent-primary shrink-0 cursor-pointer"
                     />
-                    <div className="w-14 h-9 rounded-md bg-bg border border-border overflow-hidden flex items-center justify-center shrink-0">
+                    <div className="w-12 h-9 rounded-md bg-bg border border-border overflow-hidden flex items-center justify-center shrink-0">
                       {item.thumbUrl && !thumbBroken ? (
                         <img
                           src={proxyThumbUrl(item.thumbUrl)}
@@ -803,6 +844,16 @@ export function XPage({
                 </div>
               );
             })}
+            {filteredMedia.length > visibleCount && (
+              <button
+                onClick={() => setVisibleCount((c) => c + 60)}
+                className="w-full py-2 rounded-lg bg-card border border-border hover:border-primary text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              >
+                {settings.language === "zh"
+                  ? `加载更多（已显示 ${visibleMedia.length} / ${filteredMedia.length}）`
+                  : `Load more (${visibleMedia.length} / ${filteredMedia.length})`}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -829,81 +880,105 @@ export function XPage({
       )}
 
       {/* Lightbox Full-Size Media & Tweet Detail Modal */}
-      {previewItem && (
-        <div
-          onClick={() => setPreviewItem(null)}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-        >
+      {previewItem && (() => {
+        const curIdx = filteredMedia.findIndex((m) => m.id === previewItem.id);
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-card border border-border rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+            onClick={() => setPreviewItem(null)}
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
           >
-            <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 min-w-0 text-xs">
-                <span className="font-semibold">@{previewItem.creatorHandle}</span>
-                <span className="text-muted font-mono">{previewItem.date}</span>
-                {previewItem.resolution && (
-                  <span className="px-1.5 py-0.5 rounded bg-secondary font-mono text-muted">
-                    {previewItem.resolution}
-                  </span>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-card border border-border rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+            >
+              <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0 text-xs">
+                  <span className="font-semibold">@{previewItem.creatorHandle}</span>
+                  <span className="text-muted font-mono">{previewItem.date}</span>
+                  {previewItem.resolution && (
+                    <span className="px-1.5 py-0.5 rounded bg-secondary font-mono text-muted">
+                      {previewItem.resolution}
+                    </span>
+                  )}
+                  {curIdx >= 0 && (
+                    <span className="text-muted font-mono">
+                      {curIdx + 1} / {filteredMedia.length}
+                    </span>
+                  )}
+                </div>
+                <button
+                  onClick={() => setPreviewItem(null)}
+                  className="p-1 rounded hover:bg-secondary text-muted hover:text-fg cursor-pointer"
+                >
+                  <XIcon className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="relative bg-bg flex items-center justify-center max-h-[55vh] overflow-hidden p-2">
+                {curIdx > 0 && (
+                  <button
+                    onClick={() => setPreviewItem(filteredMedia[curIdx - 1])}
+                    className="absolute left-3 z-10 p-2 rounded-full bg-card/85 border border-border hover:border-primary cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                )}
+                {previewItem.thumbUrl ? (
+                  <img
+                    src={proxyThumbUrl(
+                      previewItem.mediaType === "image" ? previewItem.mediaUrl : previewItem.thumbUrl
+                    )}
+                    alt={previewItem.title}
+                    className="max-h-[52vh] max-w-full object-contain rounded"
+                  />
+                ) : (
+                  <Film className="w-12 h-12 text-muted my-12" />
+                )}
+                {curIdx >= 0 && curIdx < filteredMedia.length - 1 && (
+                  <button
+                    onClick={() => setPreviewItem(filteredMedia[curIdx + 1])}
+                    className="absolute right-3 z-10 p-2 rounded-full bg-card/85 border border-border hover:border-primary cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
                 )}
               </div>
-              <button
-                onClick={() => setPreviewItem(null)}
-                className="p-1 rounded hover:bg-secondary text-muted hover:text-fg cursor-pointer"
-              >
-                <XIcon className="w-4 h-4" />
-              </button>
-            </div>
 
-            <div className="bg-bg flex items-center justify-center max-h-[55vh] overflow-hidden p-2">
-              {previewItem.thumbUrl ? (
-                <img
-                  src={proxyThumbUrl(
-                    previewItem.mediaType === "image" ? previewItem.mediaUrl : previewItem.thumbUrl
-                  )}
-                  alt={previewItem.title}
-                  className="max-h-[52vh] max-w-full object-contain rounded"
-                />
-              ) : (
-                <Film className="w-12 h-12 text-muted my-12" />
-              )}
-            </div>
-
-            <div className="p-4 space-y-3 border-t border-border">
-              <p className="text-xs leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto">
-                {previewItem.title || `#${previewItem.tweetId}`}
-              </p>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <button
-                  onClick={() => {
-                    const tweetUrl = `https://x.com/${previewItem.creatorHandle}/status/${previewItem.tweetId}`;
-                    if (isTauriRuntime()) {
-                      openUrl(tweetUrl).catch(() => {});
-                    } else {
-                      window.open(tweetUrl, "_blank");
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>{t.x.previewOpenOriginal}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    enqueueItems([previewItem]);
-                    setPreviewItem(null);
-                  }}
-                  className="px-4 py-1.5 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 cursor-pointer flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{t.x.enqueueSelected}</span>
-                </button>
+              <div className="p-4 space-y-3 border-t border-border">
+                <p className="text-xs leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto">
+                  {previewItem.title || `#${previewItem.tweetId}`}
+                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <button
+                    onClick={() => {
+                      const tweetUrl = `https://x.com/${previewItem.creatorHandle}/status/${previewItem.tweetId}`;
+                      if (isTauriRuntime()) {
+                        openUrl(tweetUrl).catch(() => {});
+                      } else {
+                        window.open(tweetUrl, "_blank");
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>{t.x.previewOpenOriginal}</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      enqueueItems([previewItem]);
+                      setPreviewItem(null);
+                    }}
+                    className="px-4 py-1.5 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{t.x.enqueueSelected}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

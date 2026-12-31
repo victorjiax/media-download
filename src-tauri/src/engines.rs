@@ -1,10 +1,13 @@
 use crate::config::AppSettings;
 use crate::proxy_media::build_http_client;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,9 +74,16 @@ pub fn resolve_engine_path(base: &str, custom: &str, engines_dir: &Path) -> Opti
         }
     }
 
-    // Fallback: check system PATH via `where` / `which`
+    // Fallback: check system PATH via `where` / `which` (with CREATE_NO_WINDOW on Windows)
     let finder = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(out) = std::process::Command::new(finder).arg(base).output() {
+    let mut cmd = std::process::Command::new(finder);
+    cmd.arg(base);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if let Ok(out) = cmd.output() {
         if out.status.success() {
             if let Ok(s) = String::from_utf8(out.stdout) {
                 if let Some(first) = s.lines().next() {
@@ -146,9 +156,11 @@ pub async fn check_all_engines(settings: &AppSettings, engines_dir: &Path) -> En
             path: gdl_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             license: "GPL-2.0 (external tool)".to_string(),
             download_url: if cfg!(windows) {
-                "https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.exe".to_string()
+                "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_windows.exe".to_string()
+            } else if cfg!(target_os = "macos") {
+                "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_macos".to_string()
             } else {
-                "https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.bin".to_string()
+                "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_linux".to_string()
             },
         },
         ffmpeg: EngineInfo {
@@ -170,78 +182,40 @@ pub async fn check_all_engines(settings: &AppSettings, engines_dir: &Path) -> En
     }
 }
 
-/// Downloads an official single-file engine binary (`yt-dlp` or `gallery-dl`) into `engines_dir`
-/// and returns its computed SHA-256 hex digest for transparent verification.
-pub async fn download_managed_engine(
+/// Validates executable magic bytes so HTML 404/error pages never overwrite an engine binary.
+fn validate_binary_header(path: &Path, expect_zip: bool) -> Result<(), String> {
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if meta.len() < 100_000 {
+        return Err(format!("Downloaded file is unexpectedly small ({} bytes)", meta.len()));
+    }
+    let mut hdr = [0u8; 4];
+    use std::io::Read;
+    f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    if expect_zip {
+        if &hdr[..2] != b"PK" {
+            return Err("Downloaded archive is not a valid ZIP file".to_string());
+        }
+        return Ok(());
+    }
+    if cfg!(windows) {
+        if &hdr[..2] != b"MZ" {
+            return Err("Downloaded Windows binary is not a valid PE executable (missing MZ header)".to_string());
+        }
+    } else if &hdr != b"\x7fELF" && &hdr[..2] != b"#!" && &hdr != b"\xcf\xfa\xed\xfe" && &hdr != b"\xca\xfe\xba\xbe" {
+        return Err("Downloaded file is not a valid executable binary or script".to_string());
+    }
+    Ok(())
+}
+
+/// Streams a remote URL to `dest_path` while computing SHA-256 and emitting live `engine:download_progress` events.
+async fn stream_download_to_file(
+    app: &AppHandle,
     engine_name: &str,
+    url: &str,
     proxy_url: &str,
-    engines_dir: &Path,
+    dest_path: &Path,
 ) -> Result<String, String> {
-    let (url, filename) = match engine_name {
-        "yt-dlp" => {
-            if cfg!(windows) {
-                ("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", "yt-dlp.exe")
-            } else {
-                ("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp", "yt-dlp")
-            }
-        }
-        "gallery-dl" => {
-            if cfg!(windows) {
-                ("https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.exe", "gallery-dl.exe")
-            } else {
-                ("https://github.com/mikf/gallery-dl/releases/latest/download/gallery-dl.bin", "gallery-dl")
-            }
-        }
-        "ffmpeg" => {
-            if !cfg!(windows) {
-                return Err("On Linux/macOS, please install ffmpeg via your system package manager (e.g. apt install ffmpeg / brew install ffmpeg).".to_string());
-            }
-            let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-            let client = build_http_client(proxy_url)?;
-            let resp = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch ffmpeg archive: {} (check proxy settings)", e))?;
-            if !resp.status().is_success() {
-                return Err(format!("Download ffmpeg failed with HTTP {}", resp.status()));
-            }
-            let zip_bytes = resp.bytes().await.map_err(|e| format!("Read ffmpeg archive failed: {}", e))?;
-            let mut hasher = Sha256::new();
-            hasher.update(&zip_bytes);
-            let sha = hex::encode(hasher.finalize());
-
-            fs::create_dir_all(engines_dir).map_err(|e| e.to_string())?;
-            let cursor = std::io::Cursor::new(zip_bytes);
-            let mut archive = zip::ZipArchive::new(cursor)
-                .map_err(|e| format!("Failed to open ffmpeg zip archive: {}", e))?;
-
-            let mut extracted_ffmpeg = false;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                let name = entry.name().to_string();
-                let lower = name.to_lowercase();
-                if lower.ends_with("/ffmpeg.exe") || lower == "ffmpeg.exe" || lower.ends_with("/ffprobe.exe") {
-                    let target_name = if lower.ends_with("ffprobe.exe") { "ffprobe.exe" } else { "ffmpeg.exe" };
-                    let tmp_path = engines_dir.join(format!("{}.tmp", target_name));
-                    let final_path = engines_dir.join(target_name);
-                    let mut out_file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
-                    drop(out_file);
-                    fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
-                    if target_name == "ffmpeg.exe" {
-                        extracted_ffmpeg = true;
-                    }
-                }
-            }
-            if !extracted_ffmpeg {
-                return Err("ffmpeg.exe was not found inside the downloaded archive".to_string());
-            }
-            return Ok(sha);
-        }
-        _ => return Err(format!("Unknown engine: {}", engine_name)),
-    };
-
     let client = build_http_client(proxy_url)?;
     let resp = client
         .get(url)
@@ -253,26 +227,167 @@ pub async fn download_managed_engine(
         return Err(format!("Download {} failed with HTTP {}", engine_name, resp.status()));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| format!("Read bytes failed: {}", e))?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = fs::File::create(dest_path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let sha = hex::encode(hasher.finalize());
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = tokio::time::Instant::now();
 
+    let _ = app.emit(
+        "engine:download_progress",
+        json!({ "engine": engine_name, "downloaded": 0, "total": total, "percent": 0.0 }),
+    );
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("Read stream failed: {}", e))?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        hasher.update(&bytes);
+        downloaded += bytes.len() as u64;
+        if last_emit.elapsed().as_millis() >= 200 {
+            last_emit = tokio::time::Instant::now();
+            let pct = if total > 0 {
+                (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let _ = app.emit(
+                "engine:download_progress",
+                json!({ "engine": engine_name, "downloaded": downloaded, "total": total, "percent": pct }),
+            );
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "engine:download_progress",
+        json!({ "engine": engine_name, "downloaded": downloaded, "total": total.max(downloaded), "percent": 100.0 }),
+    );
+
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Downloads an official engine binary (`yt-dlp`, `gallery-dl`, or `ffmpeg`) into `engines_dir`
+/// with mirror fallback, streaming progress, magic-byte validation, and SHA-256 verification.
+pub async fn download_managed_engine(
+    app: &AppHandle,
+    engine_name: &str,
+    proxy_url: &str,
+    engines_dir: &Path,
+) -> Result<String, String> {
     fs::create_dir_all(engines_dir).map_err(|e| e.to_string())?;
+
+    if engine_name == "ffmpeg" {
+        if !cfg!(windows) {
+            return Err("On Linux/macOS, please install ffmpeg via your system package manager (e.g. apt install ffmpeg / brew install ffmpeg).".to_string());
+        }
+        let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+        let zip_tmp = engines_dir.join("ffmpeg-download.zip.tmp");
+        let sha = stream_download_to_file(app, engine_name, url, proxy_url, &zip_tmp).await?;
+        if let Err(e) = validate_binary_header(&zip_tmp, true) {
+            let _ = fs::remove_file(&zip_tmp);
+            return Err(e);
+        }
+
+        let zip_file = fs::File::open(&zip_tmp).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(zip_file)
+            .map_err(|e| format!("Failed to open ffmpeg zip archive: {}", e))?;
+
+        let mut extracted_ffmpeg = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let lower = entry.name().to_lowercase();
+            if lower.ends_with("/ffmpeg.exe") || lower == "ffmpeg.exe" || lower.ends_with("/ffprobe.exe") {
+                let target_name = if lower.ends_with("ffprobe.exe") { "ffprobe.exe" } else { "ffmpeg.exe" };
+                let tmp_path = engines_dir.join(format!("{}.tmp", target_name));
+                let final_path = engines_dir.join(target_name);
+                let mut out_file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+                drop(out_file);
+                let _ = fs::remove_file(&final_path);
+                fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+                if target_name == "ffmpeg.exe" {
+                    extracted_ffmpeg = true;
+                }
+            }
+        }
+        drop(archive);
+        let _ = fs::remove_file(&zip_tmp);
+
+        if !extracted_ffmpeg {
+            return Err("ffmpeg.exe was not found inside the downloaded archive".to_string());
+        }
+        return Ok(sha);
+    }
+
+    let (urls, filename): (Vec<&str>, &str) = match engine_name {
+        "yt-dlp" => {
+            if cfg!(windows) {
+                (
+                    vec!["https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"],
+                    "yt-dlp.exe",
+                )
+            } else {
+                (
+                    vec!["https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"],
+                    "yt-dlp",
+                )
+            }
+        }
+        "gallery-dl" => {
+            if cfg!(windows) {
+                (
+                    vec![
+                        "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_windows.exe",
+                        "https://codeberg.org/mikf/gallery-dl/releases/latest/download/gallery-dl.exe",
+                    ],
+                    "gallery-dl.exe",
+                )
+            } else if cfg!(target_os = "macos") {
+                (
+                    vec!["https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_macos"],
+                    "gallery-dl",
+                )
+            } else {
+                (
+                    vec![
+                        "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_linux",
+                        "https://codeberg.org/mikf/gallery-dl/releases/latest/download/gallery-dl.bin",
+                    ],
+                    "gallery-dl",
+                )
+            }
+        }
+        _ => return Err(format!("Unknown engine: {}", engine_name)),
+    };
+
     let tmp_path = engines_dir.join(format!("{}.tmp", filename));
     let final_path = engines_dir.join(filename);
+    let mut last_err = String::new();
 
-    {
-        let mut f = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
+    for url in urls {
+        match stream_download_to_file(app, engine_name, url, proxy_url, &tmp_path).await {
+            Ok(sha) => {
+                if let Err(e) = validate_binary_header(&tmp_path, false) {
+                    let _ = fs::remove_file(&tmp_path);
+                    last_err = format!("{} ({})", e, url);
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+                }
+                let _ = fs::remove_file(&final_path);
+                fs::rename(&tmp_path, &final_path)
+                    .map_err(|e| format!("Install {} failed: {}", engine_name, e))?;
+                return Ok(sha);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                last_err = e;
+            }
+        }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
-    }
-
-    fs::rename(&tmp_path, &final_path).map_err(|e| format!("Install {} failed: {}", engine_name, e))?;
-    Ok(sha)
+    Err(format!("Failed to install {}: {}", engine_name, last_err))
 }

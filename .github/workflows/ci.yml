@@ -38,6 +38,9 @@ jobs:
         with:
           go-version: "1.26"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
 
       - run: npm ci && npm run build
       - name: Build Go Sidecar

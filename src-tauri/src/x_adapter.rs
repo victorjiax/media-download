@@ -94,12 +94,13 @@ pub fn diagnose_cookie_stderr(stderr: &str) -> Option<String> {
 }
 
 /// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
-/// via `gallery-dl --dump-json` for preview & selective download.
+/// via `gallery-dl --dump-json` for preview & selective download. Supports mid-flight cancellation.
 pub async fn fetch_x_creator_media(
     req: &XFetchRequest,
     settings: &AppSettings,
     engines_dir: &Path,
     runtime_cookie_path: &Path,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<XFetchResult, String> {
     let single_tweet_url = extract_single_tweet_url(&req.input);
     let handle = normalize_x_handle(&req.input);
@@ -158,21 +159,57 @@ pub async fn fetch_x_creator_media(
         }
     }
 
-    cmd.arg(&target_url);
+    cmd.arg(&target_url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
-    let output = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to launch gallery-dl: {}", e))?;
 
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut stdout_pipe = child.stdout.take().ok_or("gallery-dl stdout missing")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("gallery-dl stderr missing")?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
+        buf
+    });
+
+    if let Some(rx) = cancel_rx {
+        tokio::select! {
+            _ = rx => {
+                let _ = child.kill().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err("Fetch canceled by user".to_string());
+            }
+            res = child.wait() => {
+                res.map_err(|e| format!("gallery-dl process failed: {}", e))?;
+            }
+        }
+    } else {
+        child
+            .wait()
+            .await
+            .map_err(|e| format!("gallery-dl process failed: {}", e))?;
+    }
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     if let Some(diag) = diagnose_cookie_stderr(&stderr) {
         return Err(diag);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let parsed_val: Value = serde_json::from_str(&stdout).map_err(|_| {
         if !stderr.trim().is_empty() {
             format!("gallery-dl error: {}", stderr.lines().take(4).collect::<Vec<_>>().join(" | "))

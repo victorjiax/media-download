@@ -109,3 +109,24 @@ func TestResumeStatePersistence(t *testing.T) {
 	}
 }
 
+func TestExpandStrippedJPEG(t *testing.T) {
+	stripped := []byte{0x01, 0x28, 0x1e, 0xaa, 0xbb, 0xcc}
+	jpeg := expandStrippedJPEG(stripped)
+	if len(jpeg) != len(tgStrippedJPEGHeader)+5 {
+		t.Fatalf("unexpected jpeg len %d", len(jpeg))
+	}
+	if jpeg[0] != 0xff || jpeg[1] != 0xd8 {
+		t.Fatalf("missing JPEG SOI header")
+	}
+	if jpeg[164] != 0x28 || jpeg[166] != 0x1e {
+		t.Fatalf("dimensions not written: h=%x w=%x", jpeg[164], jpeg[166])
+	}
+	if jpeg[len(jpeg)-2] != 0xff || jpeg[len(jpeg)-1] != 0xd9 {
+		t.Fatalf("missing JPEG EOI footer")
+	}
+	if expandStrippedJPEG([]byte{0x02, 0x10, 0x10}) != nil {
+		t.Fatalf("expected nil for unsupported stripped version")
+	}
+}
+
+

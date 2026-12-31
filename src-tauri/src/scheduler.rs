@@ -42,6 +42,7 @@ pub struct TaskHandle {
 
 pub struct DownloadScheduler {
     active_handles: Arc<Mutex<HashMap<String, TaskHandle>>>,
+    reserved_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     semaphore: std::sync::RwLock<Arc<Semaphore>>,
 }
 
@@ -49,6 +50,7 @@ impl DownloadScheduler {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             active_handles: Arc::new(Mutex::new(HashMap::new())),
+            reserved_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semaphore: std::sync::RwLock::new(Arc::new(Semaphore::new(max_concurrent.max(1)))),
         }
     }
@@ -58,6 +60,33 @@ impl DownloadScheduler {
         if let Ok(mut guard) = self.semaphore.write() {
             *guard = Arc::new(Semaphore::new(max_concurrent.max(1)));
         }
+    }
+
+    /// Reserves a unique output path across both disk and in-flight batch queue tasks.
+    async fn reserve_unique_path(&self, raw: PathBuf) -> PathBuf {
+        let mut reserved = self.reserved_paths.lock().await;
+        let mut candidate = dedup_path(raw.clone());
+        let stem = raw
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "media".to_string());
+        let ext = raw
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = raw.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut counter = 1u32;
+        while reserved.contains(&candidate) || candidate.exists() {
+            let name = if ext.is_empty() {
+                format!("{}_{}", stem, counter)
+            } else {
+                format!("{}_{}.{}", stem, counter, ext)
+            };
+            candidate = parent.join(name);
+            counter += 1;
+        }
+        reserved.insert(candidate.clone());
+        candidate
     }
 
     /// Creates a new task record in SQLite (skipping if already archived when requested) and launches it.
@@ -97,7 +126,7 @@ impl DownloadScheduler {
                 ext: &req.ext,
             },
         );
-        let out_path = dedup_path(raw_path);
+        let out_path = self.reserve_unique_path(raw_path).await;
 
         let task = DownloadTaskRecord {
             id: Uuid::new_v4().to_string(),
@@ -170,15 +199,18 @@ impl DownloadScheduler {
                 let _ = tx.send(graceful_finalize);
             }
         }
-        // Also cancel inside Go TG sidecar if it's a Telegram task
-        let _ = tg
-            .call(app, &paths.engines_dir, "cancel_download", json!({ "task_id": task_id }))
-            .await;
 
         if let Some(mut task) = db.get_task(task_id)? {
+            // Only send cancel RPC to Go TG sidecar if this is actually a Telegram task
+            if task.platform == "TG" {
+                let _ = tg
+                    .call(app, &paths.engines_dir, "cancel_download", json!({ "task_id": task_id }))
+                    .await;
+            }
             if new_status == "canceled" && !task.output_path.is_empty() {
                 let _ = fs::remove_file(format!("{}.part", task.output_path));
                 let _ = fs::remove_file(format!("{}.mvresume", task.output_path));
+                self.reserved_paths.lock().await.remove(&PathBuf::from(&task.output_path));
             }
             task.status = new_status.to_string();
             task.speed_bps = 0;
@@ -204,6 +236,7 @@ impl DownloadScheduler {
             .map(|g| Arc::clone(&g))
             .unwrap_or_else(|_| Arc::new(Semaphore::new(3)));
         let handles = Arc::clone(&self.active_handles);
+        let reserved_paths = Arc::clone(&self.reserved_paths);
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<bool>();
         handles.lock().await.insert(
             task.id.clone(),
@@ -221,6 +254,7 @@ impl DownloadScheduler {
             // Check if canceled while queued
             if cancel_rx.try_recv().is_ok() {
                 handles.lock().await.remove(&task.id);
+                reserved_paths.lock().await.remove(&PathBuf::from(&task.output_path));
                 return;
             }
 
@@ -247,6 +281,7 @@ impl DownloadScheduler {
             };
 
             handles.lock().await.remove(&task.id);
+            reserved_paths.lock().await.remove(&PathBuf::from(&task.output_path));
 
             match result {
                 Ok(final_path) => {
@@ -275,7 +310,11 @@ impl DownloadScheduler {
                     if !db.has_active_tasks().unwrap_or(true) {
                         let _ = app.emit(
                             "queue:all_completed",
-                            json!({ "lastTitle": task.title, "onQueueComplete": settings.on_queue_complete }),
+                            json!({
+                                "lastTitle": task.title,
+                                "onQueueComplete": settings.on_queue_complete,
+                                "notifyOnComplete": settings.notify_on_complete
+                            }),
                         );
                     }
                 }
@@ -336,14 +375,24 @@ async fn run_direct_http_download(
     }
 
     let part_path = PathBuf::from(format!("{}.part", task.output_path));
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
     let client = build_http_client(&settings.proxy_url)?;
     let mut req = client.get(&task.source_url);
     if existing_len > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
     }
-    let resp = req.send().await.map_err(|e| format!("HTTP download failed: {}", e))?;
+    let mut resp = req.send().await.map_err(|e| format!("HTTP download failed: {}", e))?;
+    // Recover cleanly if server returns 416 Range Not Satisfiable (stale or complete .part)
+    if resp.status().as_u16() == 416 && existing_len > 0 {
+        let _ = fs::remove_file(&part_path);
+        existing_len = 0;
+        resp = client
+            .get(&task.source_url)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP download retry failed: {}", e))?;
+    }
     if !resp.status().is_success() && resp.status().as_u16() != 206 {
         return Err(format!("HTTP status {}", resp.status()));
     }
@@ -471,7 +520,9 @@ async fn run_ytdlp_download(
     let mut cmd = Command::new(&ytdlp);
     cmd.arg("--newline")
         .arg("--continue")
-        .arg("--no-part")
+        .arg("--no-simulate")
+        .arg("--print")
+        .arg("after_move:MVFILE:%(filepath)s")
         .arg("--progress-template")
         .arg("MVPROG:%(progress._percent_str)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s");
 
@@ -572,6 +623,7 @@ async fn run_ytdlp_download(
 
     let prog_re = Regex::new(r"MVPROG:\s*([0-9.]+)%?\|([^|]*)\|([^|]*)\|(.*)").unwrap();
     let mut graceful_stopped = false;
+    let mut captured_filepath: Option<String> = None;
     let mut last_emit = tokio::time::Instant::now();
     let mut last_db_flush = tokio::time::Instant::now();
 
@@ -606,6 +658,13 @@ async fn run_ytdlp_download(
             line = out_lines.next_line() => {
                 match line {
                     Ok(Some(l)) => {
+                        if let Some(fp) = l.strip_prefix("MVFILE:") {
+                            let trimmed = fp.trim();
+                            if !trimmed.is_empty() {
+                                captured_filepath = Some(trimmed.to_string());
+                            }
+                            continue;
+                        }
                         if let Some(caps) = prog_re.captures(&l) {
                             let pct = caps.get(1).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(task.progress);
                             let spd = caps.get(2).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0) as i64;
@@ -642,11 +701,31 @@ async fn run_ytdlp_download(
         ));
     }
 
+    let resolved_path = captured_filepath
+        .filter(|p| PathBuf::from(p).exists())
+        .or_else(|| {
+            let final_ext = if mode == "audio" { audio_codec } else { "mp4" };
+            let expected = out_path.with_extension(final_ext);
+            if expected.exists() {
+                Some(expected.to_string_lossy().to_string())
+            } else {
+                // Fallback scan for any alternate container (.mkv, .webm, .ts, .m4a) matching stem
+                for ext in ["mp4", "mkv", "webm", "ts", "m4a", "mp3", "flac", "wav"] {
+                    let cand = out_path.with_extension(ext);
+                    if cand.exists() {
+                        return Some(cand.to_string_lossy().to_string());
+                    }
+                }
+                None
+            }
+        })
+        .unwrap_or_else(|| task.output_path.clone());
+
     // If mode == "both", also extract standalone audio file alongside video
     if mode == "both" {
         if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, &paths.engines_dir) {
-            let final_video = out_path.with_extension("mp4");
-            let audio_out = out_path.with_extension(audio_codec);
+            let final_video = PathBuf::from(&resolved_path);
+            let audio_out = final_video.with_extension(audio_codec);
             if final_video.exists() {
                 let mut ff_cmd = Command::new(ff);
                 ff_cmd.args(["-y", "-i", &final_video.to_string_lossy(), "-vn", &audio_out.to_string_lossy()]);
@@ -657,13 +736,7 @@ async fn run_ytdlp_download(
         }
     }
 
-    let final_ext = if mode == "audio" { audio_codec } else { "mp4" };
-    let expected = out_path.with_extension(final_ext);
-    if expected.exists() {
-        Ok(expected.to_string_lossy().to_string())
-    } else {
-        Ok(task.output_path.clone())
-    }
+    Ok(resolved_path)
 }
 
 fn write_metadata_sidecar(media_path: &str, task: &DownloadTaskRecord, opts: &Value) {

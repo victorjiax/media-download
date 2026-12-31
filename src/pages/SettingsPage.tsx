@@ -33,6 +33,7 @@ export function SettingsPage({
   const [tgApiHash, setTgApiHash] = useState("");
   const [engines, setEngines] = useState<EngineStatusReport | null>(null);
   const [installingEngine, setInstallingEngine] = useState<string | null>(null);
+  const [engineProgress, setEngineProgress] = useState<{ engine: string; percent: number } | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
@@ -52,6 +53,16 @@ export function SettingsPage({
 
   useEffect(() => {
     loadEngines();
+    if (!isTauriRuntime()) return;
+    let unsub: (() => void) | undefined;
+    api
+      .listenEvent<{ engine: string; percent: number }>("engine:download_progress", (p) => {
+        setEngineProgress(p.percent >= 100 ? null : { engine: p.engine, percent: p.percent });
+      })
+      .then((u) => {
+        unsub = u;
+      });
+    return () => unsub?.();
   }, []);
 
   const handleBrowseDownloadDir = async () => {
@@ -473,36 +484,55 @@ export function SettingsPage({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
           {engines &&
-            [engines.ytdlp, engines.gallerydl, engines.ffmpeg, engines.tgEngine].map((eng) => (
-              <div
-                key={eng.name}
-                className="p-3 rounded-lg bg-bg border border-border flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold font-mono">{eng.name}</span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[11px] ${
-                        eng.installed ? "bg-success/15 text-success" : "bg-error/15 text-error"
-                      }`}
-                    >
-                      {eng.installed ? eng.version || t.settings.installed : t.settings.missing}
-                    </span>
+            [engines.ytdlp, engines.gallerydl, engines.ffmpeg, engines.tgEngine].map((eng) => {
+              const dlPct = engineProgress?.engine === eng.name ? engineProgress.percent : null;
+              return (
+                <div
+                  key={eng.name}
+                  className="p-3 rounded-lg bg-bg border border-border space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold font-mono">{eng.name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[11px] ${
+                            eng.installed ? "bg-success/15 text-success" : "bg-error/15 text-error"
+                          }`}
+                        >
+                          {eng.installed ? eng.version || t.settings.installed : t.settings.missing}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-muted mt-0.5 truncate">{eng.license}</div>
+                    </div>
+                    {(eng.name === "yt-dlp" || eng.name === "gallery-dl" || eng.name === "ffmpeg") && (
+                      <button
+                        onClick={() => handleInstallEngine(eng.name)}
+                        disabled={installingEngine !== null}
+                        className="px-2.5 py-1.5 rounded-md bg-secondary border border-border hover:border-primary text-xs cursor-pointer shrink-0 flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          {installingEngine === eng.name
+                            ? dlPct !== null
+                              ? `${dlPct.toFixed(0)}%`
+                              : "..."
+                            : t.settings.installOrUpdate}
+                        </span>
+                      </button>
+                    )}
                   </div>
-                  <div className="text-[11px] text-muted mt-0.5 truncate">{eng.license}</div>
+                  {dlPct !== null && (
+                    <div className="w-full h-1.5 rounded-full bg-secondary overflow-hidden">
+                      <div
+                        className="h-full bg-primary transition-all duration-200"
+                        style={{ width: `${Math.min(100, Math.max(2, dlPct))}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
-                {(eng.name === "yt-dlp" || eng.name === "gallery-dl" || eng.name === "ffmpeg") && (
-                  <button
-                    onClick={() => handleInstallEngine(eng.name)}
-                    disabled={installingEngine !== null}
-                    className="px-2.5 py-1.5 rounded-md bg-secondary border border-border hover:border-primary text-xs cursor-pointer shrink-0 flex items-center gap-1"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{installingEngine === eng.name ? "..." : t.settings.installOrUpdate}</span>
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
         </div>
       </div>
 

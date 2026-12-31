@@ -63,6 +63,8 @@ export function App() {
   const [missingEngines, setMissingEngines] = useState<string[]>([]);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [initingEngines, setInitingEngines] = useState(false);
+  const [engineDlProgress, setEngineDlProgress] = useState<{ engine: string; percent: number } | null>(null);
+  const [shutdownCountdown, setShutdownCountdown] = useState<number | null>(null);
 
   const settings = bootstrap.settings;
   const t = getDict(settings.language);
@@ -98,6 +100,7 @@ export function App() {
       showToast(String(e));
     } finally {
       setInitingEngines(false);
+      setEngineDlProgress(null);
     }
   };
 
@@ -120,6 +123,15 @@ export function App() {
       // ignore transient error
     }
   }, []);
+
+  // Countdown tick for cancelable Windows shutdown grace timer
+  useEffect(() => {
+    if (shutdownCountdown === null || shutdownCountdown <= 0) return;
+    const id = setInterval(() => {
+      setShutdownCountdown((c) => (c !== null && c > 1 ? c - 1 : null));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [shutdownCountdown !== null]);
 
   // Theme sync (System / Light / Dark)
   useEffect(() => {
@@ -174,32 +186,44 @@ export function App() {
       .then((u) => unsubs.push(u));
 
     api
+      .listenEvent<{ engine: string; percent: number }>("engine:download_progress", (p) => {
+        setEngineDlProgress(p.percent >= 100 ? null : { engine: p.engine, percent: p.percent });
+      })
+      .then((u) => unsubs.push(u));
+
+    api
       .listenEvent<{ url: string; platform: "X" | "TG" | "WEB" }>("clipboard:url_detected", (ev) => {
         setClipboardAlert(ev);
       })
       .then((u) => unsubs.push(u));
 
     api
-      .listenEvent<{ lastTitle: string; onQueueComplete: string }>("queue:all_completed", (ev) => {
-        refreshBootstrap();
-        if (typeof Notification !== "undefined") {
-          const sendNotif = () => {
-            new Notification("MediaVault", {
-              body: `All downloads finished (${ev.lastTitle})`,
-            });
-          };
-          if (Notification.permission === "granted") {
-            sendNotif();
-          } else if (Notification.permission !== "denied") {
-            Notification.requestPermission().then((p) => {
-              if (p === "granted") sendNotif();
-            });
+      .listenEvent<{ lastTitle: string; onQueueComplete: string; notifyOnComplete?: boolean }>(
+        "queue:all_completed",
+        (ev) => {
+          refreshBootstrap();
+          if (ev.notifyOnComplete !== false && typeof Notification !== "undefined") {
+            const sendNotif = () => {
+              new Notification("MediaVault", {
+                body: `All downloads finished (${ev.lastTitle})`,
+              });
+            };
+            if (Notification.permission === "granted") {
+              sendNotif();
+            } else if (Notification.permission !== "denied") {
+              Notification.requestPermission().then((p) => {
+                if (p === "granted") sendNotif();
+              });
+            }
+          }
+          if (ev.onQueueComplete === "sleep") {
+            api.triggerPowerAction("sleep").catch(() => {});
+          } else if (ev.onQueueComplete === "shutdown") {
+            setShutdownCountdown(60);
+            api.triggerPowerAction("shutdown").catch(() => {});
           }
         }
-        if (ev.onQueueComplete === "sleep" || ev.onQueueComplete === "shutdown") {
-          api.triggerPowerAction(ev.onQueueComplete).catch(() => {});
-        }
-      })
+      )
       .then((u) => unsubs.push(u));
 
     return () => unsubs.forEach((u) => u());
@@ -336,6 +360,29 @@ export function App() {
 
         {/* Main Content */}
         <main className="flex-1 min-w-0 bg-content overflow-y-auto flex flex-col">
+          {shutdownCountdown !== null && (
+            <div className="mx-4 md:mx-5 mt-3 rounded-xl px-4 py-2.5 bg-error/15 border border-error/50 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-medium text-error">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  {settings.language === "zh"
+                    ? `队列全部完成，系统将在 ${shutdownCountdown} 秒后自动关机`
+                    : `All downloads complete. System will shut down in ${shutdownCountdown}s`}
+                </span>
+              </div>
+              <button
+                onClick={() => {
+                  setShutdownCountdown(null);
+                  api.triggerPowerAction("cancel_shutdown").catch(() => {});
+                  showToast(settings.language === "zh" ? "已取消自动关机" : "Scheduled shutdown canceled");
+                }}
+                className="px-3 py-1 rounded-lg bg-error text-white font-semibold hover:opacity-90 cursor-pointer"
+              >
+                {settings.language === "zh" ? "立即取消关机" : "Cancel Shutdown"}
+              </button>
+            </div>
+          )}
+
           {settings.disclaimerAccepted && missingEngines.length > 0 && !bannerDismissed && (
             <div className="mx-4 md:mx-5 mt-3 rounded-xl px-4 py-2.5 bg-primary/10 border border-primary/35 text-xs flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -343,6 +390,11 @@ export function App() {
                 <span className="truncate">
                   {t.engineBanner.missingPrefix}
                   <strong className="font-mono">{missingEngines.join(", ")}</strong>
+                  {engineDlProgress && (
+                    <span className="ml-2 font-mono text-primary">
+                      ({engineDlProgress.engine}: {engineDlProgress.percent.toFixed(0)}%)
+                    </span>
+                  )}
                 </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -351,7 +403,11 @@ export function App() {
                   disabled={initingEngines}
                   className="px-3 py-1 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
                 >
-                  {initingEngines ? t.engineBanner.initializing : t.engineBanner.initAll}
+                  {initingEngines
+                    ? engineDlProgress
+                      ? `${engineDlProgress.engine} ${engineDlProgress.percent.toFixed(0)}%`
+                      : t.engineBanner.initializing
+                    : t.engineBanner.initAll}
                 </button>
                 <button
                   onClick={() => setPage("settings")}

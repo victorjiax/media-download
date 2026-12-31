@@ -160,9 +160,9 @@ impl Database {
         )
         .map_err(|e| format!("init schema failed: {}", e))?;
 
-        // Any task left in 'running' state from an abrupt shutdown becomes 'paused'
+        // Any task left in 'running' or 'queued' state from an abrupt shutdown becomes 'paused'
         let _ = conn.execute(
-            "UPDATE download_tasks SET status = 'paused', speed_bps = 0 WHERE status = 'running'",
+            "UPDATE download_tasks SET status = 'paused', speed_bps = 0 WHERE status IN ('running', 'queued')",
             [],
         );
         Ok(())
@@ -634,6 +634,18 @@ impl Database {
         conn.execute("DELETE FROM media_archive WHERE archive_key = ?1", params![archive_key])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn is_archived_local_path(&self, local_path: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM media_archive WHERE local_path = ?1 LIMIT 1",
+            params![local_path],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
     }
 
     pub fn has_active_tasks(&self) -> Result<bool, String> {
