@@ -1,63 +1,127 @@
 # MediaVault
 
+<div align="center">
+
 **A clean, fast, modern Windows desktop personal media archiver for X (Twitter), Telegram, and universal web streams.**
 
-[简体中文](./README.zh-CN.md) | [Legal Disclaimer](./DISCLAIMER.md) | [Third-Party Licenses](./THIRD_PARTY_LICENSES.md)
+[![CI](https://github.com/victorjiax/media-download/actions/workflows/ci.yml/badge.svg)](https://github.com/victorjiax/media-download/actions/workflows/ci.yml)
+[![Release](https://github.com/victorjiax/media-download/actions/workflows/release.yml/badge.svg)](https://github.com/victorjiax/media-download/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/victorjiax/media-download/releases)
 
-> **Important Notice**: MediaVault is an open-source personal archiving & offline backup tool. It does **not** decrypt DRM-protected streams and is not affiliated with X Corp., Telegram FZ-LLC, or any video platform. Please review [DISCLAIMER.md](./DISCLAIMER.md) before use.
+[简体中文](./README.zh-CN.md) · [Releases](https://github.com/victorjiax/media-download/releases) · [Legal Disclaimer](./DISCLAIMER.md) · [Third-Party Licenses](./THIRD_PARTY_LICENSES.md) · [Contributing](./CONTRIBUTING.md)
 
-## Key Features
+</div>
 
-- **X (Twitter) Creator Archiver**:
-  - Fetch full creator media (original-resolution images, HD videos, GIFs) with visual grid preview & selective batch download.
-  - **History Creators Sidebar**: Quickly switch between previously fetched creators, filter by creator, remove single entries, clear history, or clear the current preview list.
-  - Date-range filtering (standard timeline cutoff + Deep Search mode to bypass older timeline cursor caps), optional FFmpeg MP4-to-true-GIF conversion, and optional `.txt`/`.json` tweet metadata export.
-  - Windows Chrome/Edge 127+ App-Bound Encryption (ABE v20)-aware authentication: supports encrypted `cookies.txt` import, quick `auth_token` + `ct0` paste, or direct Firefox cookie read (encrypted locally with Windows DPAPI).
-- **Telegram Group, Channel & Link Archiver (Go `gotd/td` MTProto v2)**:
-  - **Dual-Mode**: Guest preview fallback for small public channel links (`t.me/<channel>/<id>`), plus full MTProto v2 login (QR Code or Phone + Code + 2FA) for joined public/private groups, channels, forum topics, large 2GB/4GB videos, and content-protected chats you are authorized to view.
-  - Batch link & range parser (`t.me/c/<id>/<msg>`, `100-150` ranges, automatic Album expansion).
-  - Multi-worker parallel chunk downloads with automatic `file_reference` refresh and `FLOOD_WAIT` backoff.
-- **Universal Web Streams & Audio Extraction (`yt-dlp` + `FFmpeg`)**:
-  - Supports 1,000+ non-DRM websites (YouTube, Bilibili, TikTok, Instagram, Twitch, Vimeo, etc.) and direct `.m3u8` / `.mpd` streams.
-  - Playlist / multi-part expansion checklist, video + audio merge, **audio-only extraction** (M4A / MP3 / FLAC / WAV with embedded cover & metadata), simultaneous video + audio output, custom `Referer` / `User-Agent` headers (anti-403), and graceful livestream stop finalization.
-- **Desktop Efficiency**:
-  - Subscriptions & one-click incremental sync (SQLite deduplication archive).
-  - Optional background clipboard URL detector with quick floating prompt.
-  - Windows System Tray close-to-tray downloads, single-instance lock, proxy-routed local thumbnail cache (`mvproxy://`), bilingual Chinese/English UI, and automatic Light/Dark theme.
-  - One-click sanitized diagnostic log export (automatically scrubs cookies, tokens, API hashes, and phone numbers).
+> **Compliance Notice**: MediaVault is an independent open-source **personal media archiver and offline backup tool**. It is **not** affiliated with X Corp., Telegram FZ-LLC, YouTube/Google LLC, or any media platform, and it **does not** decrypt DRM-protected streams or bypass paywalls. Please read [DISCLAIMER.md](./DISCLAIMER.md) before using or distributing this software.
 
-## Windows Releases & SmartScreen Transparency
+---
 
-Each GitHub Release publishes verifiable artifacts built directly by GitHub Actions along with `SHA256SUMS.txt`:
+## ✨ Key Capabilities
 
-1. **`MediaVault_x.y.z_x64-setup.exe`** — Lightweight NSIS installer (downloads `yt-dlp`/`gallery-dl` on demand via in-app Engine Manager).
-2. **`MediaVault_x.y.z_x64_portable_light.zip`** — Portable green build (`portable.flag` keeps all data in `./data/`).
-3. **`MediaVault_x.y.z_x64_portable_full_offline.zip`** — Full offline portable bundle with official `yt-dlp`, `gallery-dl`, and `ffmpeg` binaries + third-party license notices.
+### 1. X (Twitter) Creator & Tweet Archiver
+- **Creator Media Grid & Selective Download**: Fetch a creator's full media gallery (original-resolution images `?name=orig`, HD MP4 videos, GIFs) with visual thumbnail cards, video duration badges, full-size **Lightbox preview**, and **`Shift + Click`** range selection.
+- **History Creators Sidebar**: Automatically tracks previously fetched creators with search, one-click switching (single creator or all fetched), individual deletion, two-step confirmed "Clear History", and "Clear Current List".
+- **Flexible Date-Range & Batch Modes**: Filter by date range with quick presets (30 days / This Year / All), switch to **Deep Search** (`from:user since:.. until:.. filter:media`) to bypass older timeline cursor limits, pinpoint-fetch single tweet URLs (`/status/<id>`), or **Batch Import** multiple `@handles` / tweet URLs at once.
+- **Windows-Friendly Cookie Auth**: Aware of Windows Chrome/Edge 127+ App-Bound Encryption (`v20`) — supports drag-and-drop `cookies.txt`, quick `auth_token` + `ct0` paste (zero extensions needed), or direct Firefox cookie read. All secrets are encrypted locally via **Windows DPAPI**.
+- **Extras**: Optional FFmpeg MP4-to-true-`.gif` conversion and optional `.txt` + `.meta.json` tweet text/metadata export.
 
-> Because open-source community builds are not signed with a commercial EV certificate, Windows SmartScreen may show an unrecognized-app prompt on first launch. You can verify the file hash against `SHA256SUMS.txt` or inspect the public GitHub Actions build logs.
+### 2. Telegram Group, Channel & Link Archiver (Go `gotd/td` MTProto v2)
+- **Dual-Mode Operation**:
+  - **Guest Preview Mode (No Login)**: Automatically attempts direct extraction for small public channel preview links (`t.me/<channel>/<id>`).
+  - **Full MTProto v2 Client Mode**: Sign in via **scannable QR Code** or **Phone + Verification Code + 2FA** to browse joined public/private channels, supergroups, forum topics, and content-protected chats you are authorized to view (supports up to **2GB** / **4GB Premium** files).
+- **Power-User Link Parser**: Paste multiple public links, private `/c/` links, topic links, or **message ID ranges** (`100-150`) with automatic **Media Album** (`grouped_id`) expansion. Paginated dialog resolution supports >200 chats and archived folders.
+- **Resilient High-Speed Transfers**: Multi-worker parallel 512KB chunk downloading with **true chunk-bitmap resume** (`.mvresume`), automatic `file_reference` refresh before each download, and `FLOOD_WAIT` auto-backoff.
 
-## Architecture
+### 3. Universal Web Streams & Audio Extraction (`yt-dlp` + `FFmpeg`)
+- **1,000+ Non-DRM Websites & `.m3u8` / `.mpd` Streams**: Works with YouTube, Bilibili, TikTok, Instagram, Twitch, Vimeo, Reddit, and generic HLS/DASH streams.
+- **Track Control & Pure Audio Extraction**: Choose Video + Audio merge (with muxed/HLS automatic fallback), **Audio Only** (`M4A` / `MP3 320k` / `FLAC` / `WAV` with embedded cover & metadata), or **Video + Separate Audio**, plus optional `.srt` subtitles.
+- **Playlist, Batch & Livestream Support**: Auto-expands playlists/multi-part collections into a selectable checklist, supports **Batch URL Import**, custom `Referer` / `User-Agent` headers (for anti-403 `.m3u8`), and **graceful livestream stop** (`CTRL_BREAK_EVENT` on Windows) so MP4 containers finalize cleanly.
 
-- **Desktop Core**: Tauri 2 (Rust) + SQLite (`rusqlite`) + Windows DPAPI
-- **Frontend**: React 19 + TypeScript + Tailwind CSS v4
-- **Telegram Sidecar**: Self-contained Go binary (`sidecars/tg-engine`) using `gotd/td` (Apache-2.0)
+### 4. Modern Windows Desktop Experience
+- **Subscriptions & One-Click Incremental Sync**: Subscribe to X creators, Telegram channels, or web playlists; SQLite deduplication ensures zero duplicate downloads.
+- **Local Media Vault Gallery**: Search, filter by platform, play directly, reveal in Windows Explorer, or prune archived entries.
+- **System Efficiency**: Background clipboard URL detector, per-task bandwidth limit (`KB/s`), dynamic concurrency control, throttled SQLite progress persistence, proxy-routed local thumbnail cache (`http://mvproxy.localhost`), Windows System Tray close-to-tray background downloads, single-instance lock, desktop completion notifications, and optional post-queue Sleep / 60s Shutdown.
+- **Bilingual & Adaptive**: Built-in **Chinese / English** switching, automatic **System / Light / Dark** Win11 Fluent theme, one-click Engine Manager (`yt-dlp`, `gallery-dl`, `ffmpeg`), and sanitized diagnostic log export (redacts cookies, tokens, API hashes, and phone numbers).
 
-## Development
+---
 
-```bash
-# 1. Install frontend dependencies
-npm install
+## 🏗 Architecture
 
-# 2. Build Go Telegram sidecar for your host OS
-cd sidecars/tg-engine
-go test ./...
-go build -ldflags="-s -w" -o ../../src-tauri/binaries/tg-engine-x86_64-pc-windows-msvc.exe .
-
-# 3. Run Tauri dev app
-cd ../..
-npm run tauri dev
+```mermaid
+flowchart TB
+    UI["React 19 + TypeScript + Tailwind v4\nFluent Win11 UI (ZH/EN · Light/Dark)"] <--> Rust["Tauri 2 Core (Rust · MIT)\nSQLite · DPAPI · Tray · Single-Instance · mvproxy · Scheduler"]
+    Rust --> TG["tg-engine.exe (Go + gotd/td · Apache-2.0)\nMTProto v2 · QR/2FA · 512KB Chunk Resume · Full Dialog Pagination"]
+    Rust --> YTDLP["yt-dlp.exe (Unlicense)\n1000+ Web Streams · Playlists · .m3u8/.mpd"]
+    Rust --> GDL["gallery-dl.exe (GPL-2.0 External)\nX Creator Media · Date Ranges · Orig Photos"]
+    YTDLP --> FF["ffmpeg.exe (External)\nMuxing · Audio Extraction · GIF Palette"]
+    GDL --> FF
 ```
 
-## License
+---
 
-MIT License — see [LICENSE](./LICENSE).
+## 📦 Windows Downloads & Verification
+
+Visit the [GitHub Releases](https://github.com/victorjiax/media-download/releases) page to download the latest Windows x64 build. Every release is built transparently by GitHub Actions and includes `SHA256SUMS.txt`:
+
+| Package | Description |
+| :--- | :--- |
+| **`MediaVault_x.y.z_x64-setup.exe`** | Lightweight Windows NSIS Installer (Chinese/English wizard). Uses the in-app **Engine Manager** to download official `yt-dlp`, `gallery-dl`, and `ffmpeg` binaries on first launch. |
+| **`MediaVault_x.y.z_x64_portable_light.zip`** | Portable green build (`portable.flag` keeps database, encrypted credentials, cache, and engines inside `./data/`). |
+| **`MediaVault_x.y.z_x64_portable_full_offline.zip`** | Full offline portable bundle pre-populated with official unmodified `yt-dlp.exe`, `gallery-dl.exe`, and `ffmpeg.exe` plus third-party license notices. |
+
+> **Windows SmartScreen Note**: Community open-source builds are not signed with a commercial EV certificate, so Windows Defender SmartScreen may display an "Unknown publisher" notice on first launch. Verify your download against `SHA256SUMS.txt` or review the public GitHub Actions workflow logs in this repository.
+
+---
+
+## 🚀 Quick Setup Guide
+
+1. **Network Proxy (Optional)**: If your region requires a proxy to access X or Telegram, open **Settings → Proxy** (e.g., `socks5://127.0.0.1:7890`) and click **Test Connection**.
+2. **External Engines (Lightweight Build)**: Click **One-Click Install Missing Engines** on the top banner (or in **Settings → Engine Manager**) to fetch `yt-dlp`, `gallery-dl`, and `ffmpeg`.
+3. **X (Twitter) Cookie Auth**:
+   - Export `cookies.txt` using a local browser extension (e.g., *Get cookies.txt LOCALLY*) and drag & drop it into **Settings → Browser Cookie Auth**, **or** paste `auth_token` + `ct0` directly (recommended on Windows Chrome/Edge 127+ due to App-Bound Encryption `v20`), **or** choose Firefox direct read.
+4. **Telegram MTProto Setup**:
+   - Obtain your personal `api_id` and `api_hash` for free at [my.telegram.org](https://my.telegram.org) (open-source builds never bundle developer keys).
+   - Enter them in **Settings → Telegram MTProto API Credentials**, then sign in via **QR Code** or **Phone + Code + 2FA** on the Telegram tab.
+
+---
+
+## 🛠 Local Development
+
+### Prerequisites
+- **Node.js** 22+
+- **Rust** stable toolchain (`rustup`)
+- **Go** 1.26+ (for `sidecars/tg-engine`)
+- On Windows: Microsoft C++ Build Tools & WebView2 (pre-installed on Windows 10/11)
+
+### Build & Run
+
+```bash
+# 1. Clone and install frontend dependencies
+git clone https://github.com/victorjiax/media-download.git
+cd media-download
+npm install
+
+# 2. Test and build the Go Telegram MTProto sidecar (Windows x64)
+cd sidecars/tg-engine
+go test -v ./...
+go build -ldflags="-s -w" -o ../../src-tauri/binaries/tg-engine-x86_64-pc-windows-msvc.exe .
+cd ../..
+
+# 3. Run Rust backend tests
+cd src-tauri && cargo test && cd ..
+
+# 4. Launch Tauri desktop app in development mode
+npm run tauri dev
+
+# 5. Build Windows NSIS installer locally
+npm run tauri build -- --bundles nsis
+```
+
+---
+
+## 📄 License & Disclaimer
+
+- Source code is licensed under the **[MIT License](./LICENSE)**.
+- Third-party open-source dependencies and external CLI tool licenses are documented in **[THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)**.
+- Please review **[DISCLAIMER.md](./DISCLAIMER.md)** regarding personal archiving scope, copyright compliance, and DMCA notice procedures.

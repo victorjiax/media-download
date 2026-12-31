@@ -4,6 +4,8 @@ version = "1.0.0"
 description = "Personal media archiver & offline downloader for X, Telegram, and web streams"
 authors = ["MediaVault Contributors"]
 license = "MIT"
+repository = "https://github.com/victorjiax/media-download"
+homepage = "https://github.com/victorjiax/media-download"
 edition = "2021"
 
 [lib]
