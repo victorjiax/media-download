@@ -586,8 +586,8 @@ export function SettingsPage({
 
       {/* Row 1.5: Telegram Guest Fallback Proxy / Parser Websites */}
       <div className="bg-card border border-border rounded-xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex-1 min-w-[260px]">
             <h3 className="font-semibold text-sm flex items-center gap-2">
               <Globe className="w-4 h-4 text-primary" />
               <span>{t.settings.tgProxyTitle}</span>
@@ -934,7 +934,7 @@ export function SettingsPage({
       {/* Row 3.5: Software Auto-Updater & GitHub Proxy Mirrors */}
       <div className="bg-card border border-border rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
+          <div className="flex-1 min-w-[260px]">
             <h3 className="font-semibold text-sm flex items-center gap-2">
               <ArrowUpCircle className="w-4 h-4 text-primary" />
               <span>{t.updater.title}</span>

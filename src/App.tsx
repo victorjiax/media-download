@@ -372,7 +372,7 @@ export function App() {
   const totalSpeed = activeTasks.reduce((acc, x) => acc + (x.speedBps || 0), 0);
 
   return (
-    <div className="min-h-screen flex flex-col bg-bg text-fg">
+    <div className="h-screen overflow-hidden flex flex-col bg-bg text-fg">
       {/* Top Status Header */}
       <header className="h-11 px-3 border-b border-border bg-sidebar flex items-center justify-between gap-3 shrink-0 select-none">
         <div className="flex items-center gap-2.5 min-w-0">

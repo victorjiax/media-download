@@ -23,28 +23,31 @@
 
 ---
 
-## 🖼️ 界面预览
+## 🖼️ 界面预览（真实应用实拍截图）
 
 ### 1. X 下载 — 历史博主侧栏、日期筛选与预览/列表双视图
 <p align="center">
-  <img src="./docs/images/ui-x-downloader.jpg" alt="MediaDownload X 下载界面预览" width="96%" />
+  <img src="./docs/images/ui-x-downloader.png" alt="MediaDownload X 下载界面实拍" width="96%" />
 </p>
 
 > 左侧**历史博主**自动沉淀已拉取账号（带高清头像、媒体数角标、快速筛选与一键切换）；支持按日期范围或媒体类型（图片 / 视频 / GIF）过滤、**预览视图 / 列表视图**自由切换、**大图灯箱预览**及 **`Shift + 点击`** 区间连选批量入队。
 
 ### 2. Telegram 下载 — 免登录直连预览与备选代理/解析网站
 <p align="center">
-  <img src="./docs/images/ui-telegram-guest.jpg" alt="MediaDownload Telegram 免登录模式预览" width="96%" />
+  <img src="./docs/images/ui-telegram-guest.png" alt="MediaDownload Telegram 免登录模式实拍" width="96%" />
 </p>
 
 > **开箱免登录、无需申请 API**：直接粘贴公开频道单条链接（`t.me/频道/123`）、区间语法（`100-105`）或 `@公开频道`，即可在可视化卡片中勾选下载图片、多图相册与 `≤20MB` 预览视频；遇 `>20MB` 大视频或直连未命中时自动展示**免登录备选代理 / 解析网站**（点击自动复制链接并打开浏览器）。可选登录 **MTProto v2** 解锁私有群 `/c/` 与 `2GB/4GB` 大文件。
 
-### 3. 设置中心 — 三标签页 Cookie 认证、便携版配置目录与自动更新
+### 3. 设置中心 — 三标签页 Cookie 认证、便携版配置目录、引擎管理与自动更新
 <p align="center">
-  <img src="./docs/images/ui-settings-updater.jpg" alt="MediaDownload 设置与自动更新界面预览" width="96%" />
+  <img src="./docs/images/ui-settings-auth.png" alt="MediaDownload Cookie 认证与 Telegram 代理设置实拍" width="96%" />
+</p>
+<p align="center">
+  <img src="./docs/images/ui-settings-updater.png" alt="MediaDownload 引擎管理与自动更新设置实拍" width="96%" />
 </p>
 
-> 清晰拆分的**三标签页 Cookie 认证**（浏览器登录直读支持一键拉起浏览器打开 X 登录页并测试读取、导入 `cookies.txt`、Token 快捷粘贴）、便携版 **`./config` 一键打开与安全迁移**，以及**每次启动自动检查更新**（GitHub 直连 → 内置 2 个加速代理站自动回退 → 校验替换旧程序并重启）。
+> 清晰拆分的**三标签页 Cookie 认证**（浏览器登录直读支持一键拉起浏览器打开 X 登录页并测试读取、导入 `cookies.txt`、Token 快捷粘贴）、便携版 **`./config` 一键打开与安全迁移**、外部引擎一键安装，以及**每次启动自动检查更新**（GitHub 直连 → 内置 2 个加速代理站自动回退 → 校验替换旧程序并重启）。
 
 ---
 

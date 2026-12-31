@@ -23,28 +23,31 @@
 
 ---
 
-## 🖼️ Interface Previews
+## 🖼️ Interface Previews (Real App Screenshots)
 
 ### 1. X Downloader — Visual Grid / List, History Creators & Date-Range Archiving
 <p align="center">
-  <img src="./docs/images/ui-x-downloader.jpg" alt="MediaDownload X Downloader Interface" width="96%" />
+  <img src="./docs/images/ui-x-downloader.png" alt="MediaDownload X Downloader Interface" width="96%" />
 </p>
 
 > Browse fetched creators in the left **History Creators** sidebar (with avatars, counts, search, and one-click switching), filter by date range or media type (`Image` / `Video` / `GIF`), toggle **Grid Preview** or **List View**, inspect full-size media in **Lightbox**, and use **`Shift + Click`** range selection to queue downloads.
 
 ### 2. Telegram Downloader — Zero-Login Guest Mode & Fallback Proxy Sites
 <p align="center">
-  <img src="./docs/images/ui-telegram-guest.jpg" alt="MediaDownload Telegram Guest Mode Interface" width="96%" />
+  <img src="./docs/images/ui-telegram-guest.png" alt="MediaDownload Telegram Guest Mode Interface" width="96%" />
 </p>
 
 > Works **out of the box without login or API keys**: paste public channel posts (`t.me/channel/123`), ranges (`100-105`), or public channels (`@channel`) to preview and selectively download photos, albums, and `≤20MB` preview videos. When a video exceeds the preview cap or direct access fails, **Fallback Proxy / Parser Sites** appear automatically — clicking any site auto-copies the link and opens it in your browser. Optional **MTProto v2** login unlocks private `/c/` chats and `2GB/4GB` files.
 
-### 3. Settings — 3-Tab Cookie Auth, Portable `./config` & Auto-Updater with Proxy Mirrors
+### 3. Settings — 3-Tab Cookie Auth, Portable `./config`, Engine Manager & Auto-Updater
 <p align="center">
-  <img src="./docs/images/ui-settings-updater.jpg" alt="MediaDownload Settings and Auto-Updater Interface" width="96%" />
+  <img src="./docs/images/ui-settings-auth.png" alt="MediaDownload 3-Tab Cookie Auth & Telegram Proxies" width="96%" />
+</p>
+<p align="center">
+  <img src="./docs/images/ui-settings-updater.png" alt="MediaDownload Engine Manager & Startup Auto-Updater" width="96%" />
 </p>
 
-> Dedicated 3-tab cookie authentication (**Browser Direct Read** with one-click browser launch & cookie test, **Import `cookies.txt`**, and **Quick Token Paste** for Windows Chrome/Edge v20 ABE), **Portable `./config`** one-click directory migration, and **Startup Auto-Updater** with GitHub Direct → Acceleration Proxy Mirrors fallback (`ghfast.top` / `gh-proxy.com` + custom mirrors).
+> Dedicated 3-tab cookie authentication (**Browser Direct Read** with one-click browser launch & cookie test, **Import `cookies.txt`**, and **Quick Token Paste** for Windows Chrome/Edge v20 ABE), **Portable `./config`** one-click directory migration, one-click **Engine Manager**, and **Startup Auto-Updater** with GitHub Direct → Acceleration Proxy Mirrors fallback (`ghfast.top` / `gh-proxy.com` + custom mirrors).
 
 ---
 
