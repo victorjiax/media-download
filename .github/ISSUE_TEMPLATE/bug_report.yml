@@ -1,0 +1,46 @@
+name: Bug Report / 缺陷反馈
+description: Report a bug or unexpected behavior in MediaDownload
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please export a **Sanitized Diagnostic Log** via **Settings → Export Log** (it automatically redacts cookies, tokens, and phone numbers).
+  - type: dropdown
+    id: build_type
+    attributes:
+      label: Build Type / 安装版本
+      options:
+        - Windows NSIS Installer (*-setup.exe)
+        - Portable Light (*_portable_light.zip)
+        - Portable Full Offline (*_portable_full_offline.zip)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MediaDownload Version / 软件版本
+      placeholder: "e.g. v1.2.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version / 系统版本
+      placeholder: "e.g. Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与复现步骤
+      placeholder: Describe the steps to reproduce and what you expected to happen...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Diagnostic Log / 脱敏诊断日志（可选）
+      render: text

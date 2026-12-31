@@ -6,6 +6,7 @@ mod engines;
 mod proxy_media;
 mod scheduler;
 mod tg_adapter;
+mod updater;
 mod utils;
 mod web_adapter;
 mod x_adapter;
@@ -332,6 +333,8 @@ pub fn run() {
             commands::list_archived_media,
             commands::delete_archived_entry,
             commands::trigger_power_action,
+            commands::check_app_update,
+            commands::download_and_apply_update,
             commands::export_sanitized_logs,
         ])
         .build(tauri::generate_context!())

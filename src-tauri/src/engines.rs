@@ -1,5 +1,6 @@
-use crate::config::AppSettings;
-use crate::proxy_media::build_http_client;
+use crate::config::{AppSettings, UpdateProxySite};
+use crate::proxy_media::build_streaming_http_client;
+use crate::updater::{apply_github_proxy, is_valid_http_proxy_base, CURRENT_VERSION};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,7 +41,7 @@ fn exe_name(base: &str) -> String {
 
 /// Resolves an engine binary in priority order:
 /// 1. User custom path in settings
-/// 2. Managed engines directory (`data/engines/`)
+/// 2. Managed engines directory (`config/engines/`)
 /// 3. Adjacent bundled binaries directory
 /// 4. System PATH
 pub fn resolve_engine_path(base: &str, custom: &str, engines_dir: &Path) -> Option<PathBuf> {
@@ -174,7 +175,11 @@ pub async fn check_all_engines(settings: &AppSettings, engines_dir: &Path) -> En
         tg_engine: EngineInfo {
             name: "tg-engine".to_string(),
             installed: tg_path.is_some(),
-            version: if tg_path.is_some() { "1.0.0 (gotd/td)".to_string() } else { String::new() },
+            version: if tg_path.is_some() {
+                format!("{} (gotd/td)", CURRENT_VERSION)
+            } else {
+                String::new()
+            },
             path: tg_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             license: "MIT / Apache-2.0".to_string(),
             download_url: String::new(),
@@ -216,7 +221,7 @@ async fn stream_download_to_file(
     proxy_url: &str,
     dest_path: &Path,
 ) -> Result<String, String> {
-    let client = build_http_client(proxy_url)?;
+    let client = build_streaming_http_client(proxy_url)?;
     let resp = client
         .get(url)
         .send()
@@ -267,11 +272,12 @@ async fn stream_download_to_file(
 }
 
 /// Downloads an official engine binary (`yt-dlp`, `gallery-dl`, or `ffmpeg`) into `engines_dir`
-/// with mirror fallback, streaming progress, magic-byte validation, and SHA-256 verification.
+/// with mirror + GitHub proxy fallback, streaming progress, magic-byte validation, and SHA-256 verification.
 pub async fn download_managed_engine(
     app: &AppHandle,
     engine_name: &str,
     proxy_url: &str,
+    update_proxies: &[UpdateProxySite],
     engines_dir: &Path,
 ) -> Result<String, String> {
     fs::create_dir_all(engines_dir).map_err(|e| e.to_string())?;
@@ -319,7 +325,7 @@ pub async fn download_managed_engine(
         return Ok(sha);
     }
 
-    let (urls, filename): (Vec<&str>, &str) = match engine_name {
+    let (base_urls, filename): (Vec<&str>, &str) = match engine_name {
         "yt-dlp" => {
             if cfg!(windows) {
                 (
@@ -360,11 +366,27 @@ pub async fn download_managed_engine(
         _ => return Err(format!("Unknown engine: {}", engine_name)),
     };
 
+    // Expand GitHub release URLs with enabled GitHub acceleration proxy fallbacks
+    let mut urls: Vec<String> = base_urls.iter().map(|u| u.to_string()).collect();
+    for raw in &base_urls {
+        if raw.starts_with("https://github.com/") {
+            for p in update_proxies
+                .iter()
+                .filter(|p| p.enabled && is_valid_http_proxy_base(&p.base_url))
+            {
+                let proxied = apply_github_proxy(raw, &p.base_url);
+                if !urls.contains(&proxied) {
+                    urls.push(proxied);
+                }
+            }
+        }
+    }
+
     let tmp_path = engines_dir.join(format!("{}.tmp", filename));
     let final_path = engines_dir.join(filename);
     let mut last_err = String::new();
 
-    for url in urls {
+    for url in &urls {
         match stream_download_to_file(app, engine_name, url, proxy_url, &tmp_path).await {
             Ok(sha) => {
                 if let Err(e) = validate_binary_header(&tmp_path, false) {

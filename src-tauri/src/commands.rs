@@ -6,6 +6,9 @@ use crate::scheduler::{DownloadScheduler, EnqueueTaskRequest};
 use crate::tg_adapter::{
     inspect_guest_telegram_inputs, inspect_guest_telegram_link, GuestInspectResult, GuestPreviewResult, TgSidecar,
 };
+use crate::updater::{
+    check_for_updates, download_update_package, spawn_self_replace_updater, UpdateCheckResult, CURRENT_VERSION,
+};
 use crate::utils::{build_x_netscape_cookies, scrub_sensitive_logs};
 use crate::web_adapter::{inspect_web_stream, WebInspectRequest, WebInspectResult};
 use crate::x_adapter::{fetch_x_creator_media, probe_browser_cookies, XFetchRequest, XFetchResult};
@@ -52,6 +55,7 @@ impl AppState {
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrapInfo {
     pub settings: AppSettings,
+    pub app_version: String,
     pub is_portable: bool,
     pub data_dir: String,
     pub archive_count: i64,
@@ -67,6 +71,7 @@ pub fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo
     let has_tg_api_hash = load_secret_file(&state.paths.secrets_dir, "tg_api_hash").is_some();
     Ok(AppBootstrapInfo {
         settings,
+        app_version: CURRENT_VERSION.to_string(),
         is_portable: state.paths.is_portable,
         data_dir: state.paths.data_dir.to_string_lossy().to_string(),
         archive_count,
@@ -235,6 +240,8 @@ pub async fn test_browser_cookies(state: State<'_, AppState>, browser: String) -
 #[tauri::command]
 pub fn update_portable_config_dir(state: State<'_, AppState>, new_dir: String) -> Result<String, String> {
     let target = PathBuf::from(new_dir.trim());
+    // Flush SQLite WAL so mediadownload.db contains all latest settings and history before copying
+    let _ = state.db.checkpoint_wal();
     let migrated = migrate_portable_config_dir(&state.paths, &target)?;
     state.log_line(&format!("Migrated portable config directory to: {}", migrated));
     Ok(migrated)
@@ -331,7 +338,14 @@ pub async fn get_engine_status(state: State<'_, AppState>) -> Result<EngineStatu
 pub async fn install_engine(app: AppHandle, state: State<'_, AppState>, engine_name: String) -> Result<String, String> {
     let settings = state.current_settings();
     state.log_line(&format!("Downloading official engine binary: {}", engine_name));
-    let sha = download_managed_engine(&app, &engine_name, &settings.proxy_url, &state.paths.engines_dir).await?;
+    let sha = download_managed_engine(
+        &app,
+        &engine_name,
+        &settings.proxy_url,
+        &settings.update_proxies,
+        &state.paths.engines_dir,
+    )
+    .await?;
     state.log_line(&format!("Installed {} (SHA-256: {})", engine_name, &sha[..16]));
     Ok(sha)
 }
@@ -998,6 +1012,54 @@ pub fn trigger_power_action(action: String) -> Result<(), String> {
     }
 }
 
+// ---- Auto-Updater (GitHub Direct + Proxy Fallback + Self-Replace Restart) ----
+#[tauri::command]
+pub async fn check_app_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let settings = state.current_settings();
+    state.log_line("Checking for MediaDownload updates...");
+    let res = check_for_updates(&settings, state.paths.is_portable).await?;
+    state.log_line(&format!(
+        "Update check via {}: current={}, latest={}, has_update={}",
+        res.resolved_via, res.current_version, res.latest_version, res.has_update
+    ));
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn download_and_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    info: UpdateCheckResult,
+) -> Result<String, String> {
+    let settings = state.current_settings();
+    state.log_line(&format!(
+        "Downloading update {} ({})",
+        info.tag, info.asset_name
+    ));
+    let (pkg_path, source_label) =
+        download_update_package(&app, &info, &settings, &state.paths.cache_dir).await?;
+    state.log_line(&format!(
+        "Verified update package from {}: {}",
+        source_label,
+        pkg_path.display()
+    ));
+
+    // Stop any running downloads and shut down tg-engine sidecar so no binaries are locked on Windows
+    state.scheduler.stop_all_active().await;
+    state.tg.shutdown().await;
+
+    spawn_self_replace_updater(&pkg_path, info.is_portable_package, &state.paths)?;
+    state.log_line("Spawned self-replacing updater; exiting to complete update...");
+
+    let app_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(source_label)
+}
+
 // ---- Sanitized Diagnostic Logs ----
 #[tauri::command]
 pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, String> {
@@ -1009,7 +1071,7 @@ pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, Strin
         .unwrap_or_default();
     let report = format!(
         "=== MediaDownload Sanitized Diagnostic Log ===\n\
-         Version: 1.1.0\n\
+         Version: {}\n\
          OS: {}\n\
          Portable: {}\n\
          Config Dir: {}\n\
@@ -1017,6 +1079,7 @@ pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, Strin
          Proxy Configured: {}\n\
          --- Runtime Logs ---\n\
          {}\n",
+        CURRENT_VERSION,
         std::env::consts::OS,
         state.paths.is_portable,
         state.paths.data_dir.to_string_lossy(),

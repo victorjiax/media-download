@@ -116,13 +116,53 @@ jobs:
 
           Compress-Archive -Path "$fullDir/*" -DestinationPath "release_dist/MediaDownload_${version}_x64_portable_full_offline.zip" -Force
 
-          # 4. Generate SHA256SUMS.txt for transparent verification
+          # 4. Generate SHA256SUMS.txt & latest.json manifest for in-app auto-updater
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v$version" }
+          $dlBase = "https://github.com/$repo/releases/download/$tag"
           $files = Get-ChildItem "release_dist" -File | Where-Object { $_.Extension -in ".exe", ".zip" }
+          $hashMap = @{}
+          $sizeMap = @{}
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            $hashMap[$f.Name] = $h
+            $sizeMap[$f.Name] = $f.Length
             "$h  $($f.Name)"
           }
           Set-Content -Path "release_dist/SHA256SUMS.txt" -Value $lines
+
+          $setupName = "MediaDownload_${version}_x64-setup.exe"
+          $lightName = "MediaDownload_${version}_x64_portable_light.zip"
+          $fullName  = "MediaDownload_${version}_x64_portable_full_offline.zip"
+
+          $manifest = [ordered]@{
+            version     = $version
+            tag         = $tag
+            publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            releaseUrl  = "https://github.com/$repo/releases/tag/$tag"
+            notes       = "MediaDownload $tag Windows Release (Installer, Portable Light & Full Offline)"
+            assets      = [ordered]@{
+              installer = [ordered]@{
+                name   = $setupName
+                url    = "$dlBase/$setupName"
+                sha256 = $hashMap[$setupName]
+                size   = $sizeMap[$setupName]
+              }
+              portableLight = [ordered]@{
+                name   = $lightName
+                url    = "$dlBase/$lightName"
+                sha256 = $hashMap[$lightName]
+                size   = $sizeMap[$lightName]
+              }
+              portableFull = [ordered]@{
+                name   = $fullName
+                url    = "$dlBase/$fullName"
+                sha256 = $hashMap[$fullName]
+                size   = $sizeMap[$fullName]
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path "release_dist/latest.json" -Encoding UTF8
 
       - name: Upload GitHub Release Assets
         uses: softprops/action-gh-release@v2
@@ -132,4 +172,5 @@ jobs:
             release_dist/*.exe
             release_dist/*.zip
             release_dist/SHA256SUMS.txt
+            release_dist/latest.json
           generate_release_notes: true

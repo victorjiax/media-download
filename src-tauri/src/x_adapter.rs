@@ -148,7 +148,8 @@ pub fn parse_gallery_dl_x_json(
     let mut display_name = handle.clone();
     let mut avatar_url = String::new();
     let mut items: Vec<XMediaItem> = Vec::new();
-    let mut video_previews: HashMap<String, String> = HashMap::new(); // tweet_id -> preview image URL
+    let mut video_previews_exact: HashMap<(String, i64), String> = HashMap::new(); // (tweet_id, num) -> preview URL
+    let mut video_previews_any: HashMap<String, String> = HashMap::new(); // tweet_id -> fallback preview URL
 
     let Some(arr) = parsed_val.as_array() else {
         return (handle, display_name, avatar_url, items);
@@ -203,16 +204,18 @@ pub fn parse_gallery_dl_x_json(
             .get("tweet_id")
             .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
             .unwrap_or_default();
+        let num = meta.get("num").and_then(|v| v.as_i64()).unwrap_or(1);
 
         let raw_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        // Video preview poster emitted when `extractor.twitter.previews=true`: attach to matching video/gif!
+        // Video preview poster emitted when `extractor.twitter.previews=true`: attach to matching (tweet_id, num)!
         if raw_type == "preview" {
             if !tweet_id.is_empty() && !media_url.is_empty() {
                 let thumb = to_small_x_image_thumb(&media_url);
-                video_previews.entry(tweet_id.clone()).or_insert_with(|| thumb.clone());
-                // Backfill any already-pushed video/gif for this tweet_id
+                video_previews_exact.entry((tweet_id.clone(), num)).or_insert_with(|| thumb.clone());
+                video_previews_any.entry(tweet_id.clone()).or_insert_with(|| thumb.clone());
+                let expected_id = format!("{}_{}", tweet_id, num);
                 for existing in items.iter_mut().rev() {
-                    if existing.tweet_id == tweet_id && existing.thumb_url.is_empty() {
+                    if existing.id == expected_id && existing.thumb_url.is_empty() {
                         existing.thumb_url = thumb.clone();
                     }
                 }
@@ -220,7 +223,6 @@ pub fn parse_gallery_dl_x_json(
             continue;
         }
 
-        let num = meta.get("num").and_then(|v| v.as_i64()).unwrap_or(1);
         let ext = meta
             .get("extension")
             .and_then(|v| v.as_str())
@@ -272,8 +274,8 @@ pub fn parse_gallery_dl_x_json(
         let thumb_url = if media_type == "image" {
             to_small_x_image_thumb(&media_url)
         } else {
-            video_previews
-                .get(&tweet_id)
+            video_previews_exact
+                .get(&(tweet_id.clone(), num))
                 .cloned()
                 .or_else(|| {
                     meta.get("thumbnail")
@@ -302,13 +304,22 @@ pub fn parse_gallery_dl_x_json(
         });
     }
 
-    // Final pass: ensure any video/gif whose preview appeared later gets its thumb_url & normalized handle
+    // Final pass: ensure any video/gif whose preview appeared later gets its exact (tweet_id, num) or tweet_id thumb_url
     for item in &mut items {
         if item.creator_handle == "unknown" && !handle.is_empty() && handle != "unknown" {
             item.creator_handle = handle.clone();
         }
         if item.thumb_url.is_empty() {
-            if let Some(prev) = video_previews.get(&item.tweet_id) {
+            let item_num = item
+                .id
+                .rsplit('_')
+                .next()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1);
+            if let Some(prev) = video_previews_exact
+                .get(&(item.tweet_id.clone(), item_num))
+                .or_else(|| video_previews_any.get(&item.tweet_id))
+            {
                 item.thumb_url = prev.clone();
             }
         }
@@ -572,5 +583,27 @@ mod tests {
             items[0].thumb_url,
             "https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/poster.jpg?name=small"
         );
+    }
+
+    #[test]
+    fn test_multi_video_tweet_distinct_previews() {
+        let sample = json!([
+            [3, "https://video.twimg.com/v1.mp4", {
+                "tweet_id": 2001, "num": 1, "type": "video", "extension": "mp4", "date": "2026-12-25"
+            }],
+            [3, "https://pbs.twimg.com/thumb1.jpg?name=orig", {
+                "tweet_id": 2001, "num": 1, "type": "preview", "extension": "jpg", "date": "2026-12-25"
+            }],
+            [3, "https://video.twimg.com/v2.mp4", {
+                "tweet_id": 2001, "num": 2, "type": "video", "extension": "mp4", "date": "2026-12-25"
+            }],
+            [3, "https://pbs.twimg.com/thumb2.jpg?name=orig", {
+                "tweet_id": 2001, "num": 2, "type": "preview", "extension": "jpg", "date": "2026-12-25"
+            }]
+        ]);
+        let (_, _, _, items) = parse_gallery_dl_x_json(&sample, "userA", None, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].thumb_url, "https://pbs.twimg.com/thumb1.jpg?name=small");
+        assert_eq!(items[1].thumb_url, "https://pbs.twimg.com/thumb2.jpg?name=small");
     }
 }

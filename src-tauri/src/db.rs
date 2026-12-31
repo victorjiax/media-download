@@ -84,6 +84,13 @@ impl Database {
         Ok(db)
     }
 
+    /// Flushes WAL buffers back into the main SQLite file so portable config copies are consistent.
+    pub fn checkpoint_wal(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("SQLite WAL checkpoint failed: {}", e))
+    }
+
     fn init_schema(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute_batch(

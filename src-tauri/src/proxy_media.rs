@@ -15,9 +15,11 @@ fn thumb_semaphore() -> &'static Semaphore {
     THUMB_SEMAPHORE.get_or_init(|| Semaphore::new(8))
 }
 
-/// Builds a reqwest Client honoring the user's configured HTTP/SOCKS5 proxy.
+/// Builds a reqwest Client for short metadata/API/thumbnail requests (30s total timeout),
+/// honoring explicit proxy_url or Windows/OS system proxy automatically.
 pub fn build_http_client(proxy_url: &str) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
 
@@ -28,6 +30,34 @@ pub fn build_http_client(proxy_url: &str) -> Result<Client, String> {
     }
 
     builder.build().map_err(|e| format!("Build HTTP client failed: {}", e))
+}
+
+/// Builds a streaming HTTP client for large downloads (videos, engine binaries, app updates).
+/// Uses connect + per-read idle timeouts with NO total response-body timeout so large files never abort at 30s.
+pub fn build_streaming_http_client(proxy_url: &str) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+    let trimmed = proxy_url.trim();
+    if !trimmed.is_empty() {
+        let proxy = Proxy::all(trimmed).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder.build().map_err(|e| format!("Build streaming HTTP client failed: {}", e))
+}
+
+/// Attaches platform-appropriate Referer headers for X/Twitter and Telegram CDNs to avoid HTTP 403.
+pub fn apply_media_referer(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    if url.contains("twimg.com") {
+        req.header("Referer", "https://x.com/")
+    } else if url.contains("telesco.pe") || url.contains("cdn-telegram.org") {
+        req.header("Referer", "https://t.me/")
+    } else {
+        req
+    }
 }
 
 /// Blocks loopback, link-local, and RFC1918/ULA private network hosts to prevent SSRF via `mvproxy`.
@@ -98,12 +128,7 @@ pub async fn fetch_thumbnail_cached(
         .map_err(|_| "thumbnail semaphore closed".to_string())?;
 
     let client = build_http_client(proxy_url)?;
-    let mut req = client.get(url);
-    if url.contains("twimg.com") {
-        req = req.header("Referer", "https://x.com/");
-    } else if url.contains("telesco.pe") || url.contains("cdn-telegram.org") {
-        req = req.header("Referer", "https://t.me/");
-    }
+    let req = apply_media_referer(client.get(url), url);
     let resp = req
         .send()
         .await

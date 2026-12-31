@@ -39,6 +39,32 @@ pub fn default_tg_guest_proxies() -> Vec<TgProxySite> {
     ]
 }
 
+/// GitHub release acceleration / reverse-proxy site used as fallback when direct GitHub fails.
+/// Supports either a prefix (e.g. `https://ghfast.top/`) or a `{url}` placeholder template.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProxySite {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_update_proxies() -> Vec<UpdateProxySite> {
+    vec![
+        UpdateProxySite {
+            name: "ghfast.top (国内加速)".to_string(),
+            base_url: "https://ghfast.top/".to_string(),
+            enabled: true,
+        },
+        UpdateProxySite {
+            name: "gh-proxy.com (镜像加速)".to_string(),
+            base_url: "https://gh-proxy.com/".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -67,6 +93,10 @@ pub struct AppSettings {
     pub tg_api_id: Option<i32>,
     #[serde(default = "default_tg_guest_proxies")]
     pub tg_guest_proxies: Vec<TgProxySite>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_update_proxies")]
+    pub update_proxies: Vec<UpdateProxySite>,
     pub custom_ytdlp_path: String,
     pub custom_gallerydl_path: String,
     pub custom_ffmpeg_path: String,
@@ -112,6 +142,8 @@ impl AppSettings {
             cookie_browser: "firefox".to_string(),
             tg_api_id: None,
             tg_guest_proxies: default_tg_guest_proxies(),
+            auto_check_updates: true,
+            update_proxies: default_update_proxies(),
             custom_ytdlp_path: String::new(),
             custom_gallerydl_path: String::new(),
             custom_ffmpeg_path: String::new(),
@@ -161,19 +193,39 @@ pub fn migrate_portable_config_dir(paths: &AppPaths, new_dir: &Path) -> Result<S
     if new_dir.as_os_str().is_empty() {
         return Err("Target config directory cannot be empty".to_string());
     }
-    if new_dir == paths.data_dir {
-        return Ok(new_dir.to_string_lossy().to_string());
+    let src_canon = fs::canonicalize(&paths.data_dir).unwrap_or_else(|_| paths.data_dir.clone());
+    let normalized_new = if new_dir.is_absolute() {
+        new_dir.to_path_buf()
+    } else {
+        paths.exe_dir.join(new_dir)
+    };
+    if normalized_new == paths.data_dir || normalized_new == src_canon {
+        return Ok(normalized_new.to_string_lossy().to_string());
     }
-    fs::create_dir_all(new_dir).map_err(|e| format!("Failed to create directory: {}", e))?;
+    // Guard against infinite recursion when target is nested inside the current config directory
+    if normalized_new.starts_with(&paths.data_dir) || normalized_new.starts_with(&src_canon) {
+        return Err(
+            "Target config directory cannot be inside the current config directory.".to_string(),
+        );
+    }
 
-    // Copy core subdirectories and SQLite DB without overwriting newer files if target already populated
-    copy_dir_recursive(&paths.data_dir, new_dir)?;
+    fs::create_dir_all(&normalized_new)
+        .map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    let flag_body = format!("portable=true\nconfig_dir={}\n", new_dir.to_string_lossy());
+    let dst_canon = fs::canonicalize(&normalized_new).unwrap_or_else(|_| normalized_new.clone());
+    if dst_canon.starts_with(&src_canon) {
+        return Err(
+            "Target config directory cannot be inside the current config directory.".to_string(),
+        );
+    }
+
+    copy_dir_recursive(&paths.data_dir, &normalized_new)?;
+
+    let flag_body = format!("portable=true\nconfig_dir={}\n", normalized_new.to_string_lossy());
     fs::write(&paths.portable_flag_path, flag_body)
         .map_err(|e| format!("Failed to update portable.flag: {}", e))?;
 
-    Ok(new_dir.to_string_lossy().to_string())
+    Ok(normalized_new.to_string_lossy().to_string())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -183,12 +235,26 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        // Skip ephemeral plaintext runtime cookie & SQLite transient lock files
+        if name_str == "cookies.runtime.txt"
+            || name_str.ends_with(".db-shm")
+            || name_str.ends_with(".db-wal")
+        {
+            continue;
+        }
         let ty = entry.file_type().map_err(|e| e.to_string())?;
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(&file_name);
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else if ty.is_file() {
-            let _ = fs::copy(entry.path(), dst_path);
+            let is_critical = name_str.ends_with(".db") || name_str.ends_with(".enc") || name_str == "tg.session";
+            if let Err(e) = fs::copy(entry.path(), &dst_path) {
+                if is_critical {
+                    return Err(format!("Failed to migrate {}: {}", name_str, e));
+                }
+            }
         }
     }
     Ok(())
@@ -387,5 +453,29 @@ mod tests {
             parse_portable_config_dir("portable=true\nconfig_dir=/custom/dir\n", &base),
             PathBuf::from("/custom/dir")
         );
+    }
+
+    #[test]
+    fn test_migrate_rejects_nested_target_dir() {
+        let tmp = std::env::temp_dir().join(format!("md_cfg_test_{}", std::process::id()));
+        let data_dir = tmp.join("config");
+        let _ = fs::create_dir_all(&data_dir);
+        let paths = AppPaths {
+            is_portable: true,
+            exe_dir: tmp.clone(),
+            portable_flag_path: tmp.join("portable.flag"),
+            db_path: data_dir.join("mediadownload.db"),
+            tg_session_path: data_dir.join("secrets").join("tg.session"),
+            runtime_cookie_path: data_dir.join("secrets").join("cookies.runtime.txt"),
+            engines_dir: data_dir.join("engines"),
+            cache_dir: data_dir.join("cache"),
+            secrets_dir: data_dir.join("secrets"),
+            logs_dir: data_dir.join("logs"),
+            data_dir: data_dir.clone(),
+        };
+        let nested = data_dir.join("subdir");
+        let res = migrate_portable_config_dir(&paths, &nested);
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

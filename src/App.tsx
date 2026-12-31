@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Archive,
+  ArrowUpCircle,
   ClipboardCheck,
   Download,
+  ExternalLink,
   Globe,
   RefreshCw,
   Send,
@@ -10,7 +12,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { getDict } from "./i18n";
-import { api, formatSpeed, isTauriRuntime } from "./lib/api";
+import { api, formatBytes, formatSpeed, isTauriRuntime } from "./lib/api";
 import { QueuePage } from "./pages/QueuePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SubscriptionsPage } from "./pages/SubscriptionsPage";
@@ -18,7 +20,15 @@ import { TelegramPage } from "./pages/TelegramPage";
 import { VaultPage } from "./pages/VaultPage";
 import { WebStreamPage } from "./pages/WebStreamPage";
 import { XPage } from "./pages/XPage";
-import type { AppBootstrapInfo, AppSettings, DownloadTaskRecord, NavPage } from "./types";
+import type {
+  AppBootstrapInfo,
+  AppSettings,
+  DownloadTaskRecord,
+  NavPage,
+  UpdateCheckResult,
+  UpdateProgressPayload,
+  UpdateProxySite,
+} from "./types";
 
 export const DEFAULT_TG_GUEST_PROXIES = [
   {
@@ -37,6 +47,19 @@ export const DEFAULT_TG_GUEST_PROXIES = [
     name: "DownloadVideos365 (TG)",
     urlTemplate: "https://www.downloadvideos365.com/en/Telegram",
     kind: "web" as const,
+    enabled: true,
+  },
+];
+
+export const DEFAULT_UPDATE_PROXIES: UpdateProxySite[] = [
+  {
+    name: "ghfast.top (国内加速)",
+    baseUrl: "https://ghfast.top/",
+    enabled: true,
+  },
+  {
+    name: "gh-proxy.com (镜像加速)",
+    baseUrl: "https://gh-proxy.com/",
     enabled: true,
   },
 ];
@@ -63,6 +86,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   cookieBrowser: "firefox",
   tgApiId: null,
   tgGuestProxies: DEFAULT_TG_GUEST_PROXIES,
+  autoCheckUpdates: true,
+  updateProxies: DEFAULT_UPDATE_PROXIES,
   customYtdlpPath: "",
   customGallerydlPath: "",
   customFfmpegPath: "",
@@ -72,6 +97,7 @@ export function App() {
   const [page, setPage] = useState<NavPage>("x");
   const [bootstrap, setBootstrap] = useState<AppBootstrapInfo>({
     settings: DEFAULT_SETTINGS,
+    appVersion: "1.2.0",
     isPortable: false,
     dataDir: "",
     archiveCount: 0,
@@ -87,6 +113,15 @@ export function App() {
   const [initingEngines, setInitingEngines] = useState(false);
   const [engineDlProgress, setEngineDlProgress] = useState<{ engine: string; percent: number } | null>(null);
   const [shutdownCountdown, setShutdownCountdown] = useState<number | null>(null);
+
+  // Auto-updater state
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [updateError, setUpdateError] = useState<string>("");
+  const startupUpdateCheckedRef = useRef(false);
 
   const settings = bootstrap.settings;
   const t = getDict(settings.language);
@@ -214,6 +249,12 @@ export function App() {
       .then((u) => unsubs.push(u));
 
     api
+      .listenEvent<UpdateProgressPayload>("updater:progress", (p) => {
+        setUpdateProgress(p);
+      })
+      .then((u) => unsubs.push(u));
+
+    api
       .listenEvent<{ url: string; platform: "X" | "TG" | "WEB" }>("clipboard:url_detected", (ev) => {
         setClipboardAlert(ev);
       })
@@ -251,6 +292,70 @@ export function App() {
     return () => unsubs.forEach((u) => u());
   }, [refreshBootstrap, refreshTasks]);
 
+  const handleCheckUpdate = useCallback(
+    async (silent = false): Promise<UpdateCheckResult | null> => {
+      if (!isTauriRuntime()) return null;
+      setCheckingUpdate(true);
+      setUpdateError("");
+      try {
+        const res = await api.checkAppUpdate();
+        if (res.hasUpdate) {
+          setAvailableUpdate(res);
+          setShowUpdateModal(true);
+        } else if (!silent) {
+          showToast(`${t.updater.upToDate} (v${res.currentVersion} · ${res.resolvedVia})`);
+        }
+        return res;
+      } catch (e) {
+        if (!silent) {
+          showToast(String(e));
+        }
+        return null;
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [showToast, t.updater.upToDate]
+  );
+
+  const handleApplyUpdate = async () => {
+    if (!availableUpdate || applyingUpdate) return;
+    setApplyingUpdate(true);
+    setUpdateError("");
+    setUpdateProgress(null);
+    try {
+      await api.downloadAndApplyUpdate(availableUpdate);
+    } catch (e) {
+      setUpdateError(String(e));
+      setApplyingUpdate(false);
+    }
+  };
+
+  // Allow Escape to dismiss update modal only when not actively downloading/applying
+  useEffect(() => {
+    if (!showUpdateModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !applyingUpdate) {
+        setShowUpdateModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showUpdateModal, applyingUpdate]);
+
+  // Automatic silent update check once on every startup (when enabled)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (!bootstrap.dataDir || !settings.disclaimerAccepted) return;
+    if (!settings.autoCheckUpdates) return;
+    if (startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    const timer = setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [bootstrap.dataDir, settings.disclaimerAccepted, settings.autoCheckUpdates, handleCheckUpdate]);
+
   const handleSaveSettings = async (next: AppSettings) => {
     try {
       if (isTauriRuntime()) {
@@ -275,10 +380,22 @@ export function App() {
             MD
           </div>
           <span className="font-semibold text-sm tracking-tight">{t.appName}</span>
+          <span className="text-[11px] font-mono text-muted">v{bootstrap.appVersion}</span>
           {bootstrap.isPortable && (
             <span className="px-1.5 py-0.5 rounded text-[11px] bg-secondary text-muted border border-border">
               {t.portableBadge}
             </span>
+          )}
+          {availableUpdate?.hasUpdate && (
+            <button
+              onClick={() => setShowUpdateModal(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/15 text-primary border border-primary/40 text-[11px] font-semibold hover:bg-primary/25 cursor-pointer"
+            >
+              <ArrowUpCircle className="w-3.5 h-3.5" />
+              <span>
+                {t.updater.newVersionBadge} {availableUpdate.tag}
+              </span>
+            </button>
           )}
         </div>
 
@@ -492,10 +609,15 @@ export function App() {
             <SettingsPage
               t={t}
               settings={settings}
+              appVersion={bootstrap.appVersion}
               isPortable={bootstrap.isPortable}
               dataDir={bootstrap.dataDir}
               hasXCookie={bootstrap.hasXCookie}
               hasTgApiHash={bootstrap.hasTgApiHash}
+              availableUpdate={availableUpdate}
+              checkingUpdate={checkingUpdate}
+              onCheckUpdateNow={() => handleCheckUpdate(false)}
+              onOpenUpdateModal={() => setShowUpdateModal(true)}
               onSaveSettings={handleSaveSettings}
               onRefreshBootstrap={refreshBootstrap}
               onEnginesChanged={refreshEngineBanner}
@@ -543,6 +665,123 @@ export function App() {
             >
               {t.clipboardPopup.openAndInspect}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* New Version Available & Self-Updating Modal */}
+      {showUpdateModal && availableUpdate?.hasUpdate && (
+        <div
+          onClick={() => !applyingUpdate && setShowUpdateModal(false)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-card border border-border rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ArrowUpCircle className="w-5 h-5 text-primary shrink-0" />
+                <h2 className="text-base font-bold">
+                  {t.updater.newVersionFound}: {availableUpdate.tag}
+                </h2>
+              </div>
+              {!applyingUpdate && (
+                <button
+                  onClick={() => setShowUpdateModal(false)}
+                  className="text-muted hover:text-fg text-sm cursor-pointer"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            <div className="p-3 rounded-xl bg-bg border border-border text-xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-muted">{t.updater.currentVersion}</span>
+                <span className="font-mono">
+                  v{availableUpdate.currentVersion} →{" "}
+                  <strong className="text-primary">v{availableUpdate.latestVersion}</strong>
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted">{t.updater.channelLabel}</span>
+                <span className="font-medium text-success">{availableUpdate.resolvedVia}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted shrink-0">{t.updater.packageLabel}</span>
+                <span className="font-mono truncate">
+                  {availableUpdate.assetName}
+                  {availableUpdate.assetSize > 0 ? ` (${formatBytes(availableUpdate.assetSize)})` : ""}
+                </span>
+              </div>
+            </div>
+
+            {availableUpdate.notes && (
+              <div className="max-h-40 overflow-y-auto p-3 rounded-xl bg-bg border border-border text-xs text-muted whitespace-pre-wrap leading-relaxed">
+                {availableUpdate.notes}
+              </div>
+            )}
+
+            {applyingUpdate && (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-primary font-medium">
+                    {updateProgress?.phase === "verified"
+                      ? t.updater.applying
+                      : `${t.updater.updating}${updateProgress?.source ? ` (${updateProgress.source})` : ""}`}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {updateProgress ? `${updateProgress.percent.toFixed(0)}%` : "..."}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-secondary overflow-hidden">
+                  <div
+                    className="h-full bg-primary transition-all duration-200"
+                    style={{
+                      width: `${Math.min(100, Math.max(4, updateProgress?.percent || 4))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {updateError && (
+              <div className="p-2.5 rounded-lg bg-error/10 border border-error/40 text-error text-xs break-all">
+                {updateError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border text-xs">
+              <button
+                disabled={applyingUpdate}
+                onClick={() =>
+                  api.launchBrowserLogin("default", availableUpdate.releaseUrl).catch((e) => showToast(String(e)))
+                }
+                className="inline-flex items-center gap-1 text-muted hover:text-primary cursor-pointer disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{t.updater.openReleasePage}</span>
+              </button>
+              <div className="flex items-center gap-2">
+                {!applyingUpdate && (
+                  <button
+                    onClick={() => setShowUpdateModal(false)}
+                    className="px-3 py-2 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
+                  >
+                    {t.updater.later}
+                  </button>
+                )}
+                <button
+                  onClick={handleApplyUpdate}
+                  disabled={applyingUpdate}
+                  className="px-4 py-2 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{applyingUpdate ? t.updater.updating : t.updater.updateNow}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

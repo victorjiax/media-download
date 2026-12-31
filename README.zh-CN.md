@@ -1,15 +1,21 @@
-# MediaDownload
-
 <div align="center">
+
+<img src="./docs/images/hero-banner.jpg" alt="MediaDownload 主视觉横幅" width="100%" />
+
+# MediaDownload
 
 **简洁、高效、现代化的 Windows 桌面端个人媒体归档与离线下载工具，一站式支持 X (Twitter)、Telegram 与全网流媒体/音频。**
 
 [![CI](https://github.com/victorjiax/media-download/actions/workflows/ci.yml/badge.svg)](https://github.com/victorjiax/media-download/actions/workflows/ci.yml)
 [![Release](https://github.com/victorjiax/media-download/actions/workflows/release.yml/badge.svg)](https://github.com/victorjiax/media-download/releases)
+[![最新版本](https://img.shields.io/github/v/release/victorjiax/media-download?color=38bdf8&label=Latest)](https://github.com/victorjiax/media-download/releases/latest)
+[![总下载量](https://img.shields.io/github/downloads/victorjiax/media-download/total?color=22c55e&label=Downloads)](https://github.com/victorjiax/media-download/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/victorjiax/media-download/releases)
 
-[English](./README.md) · [版本下载](https://github.com/victorjiax/media-download/releases) · [免责声明](./DISCLAIMER.md) · [第三方开源许可](./THIRD_PARTY_LICENSES.md) · [贡献指南](./CONTRIBUTING.md)
+[English](./README.md) · [版本下载](https://github.com/victorjiax/media-download/releases) · [更新日志](./CHANGELOG.md) · [免责声明](./DISCLAIMER.md) · [第三方开源许可](./THIRD_PARTY_LICENSES.md) · [贡献指南](./CONTRIBUTING.md)
+
+[界面预览](#-界面预览) · [功能对比矩阵](#-核心功能一览) · [Windows 下载](#-windows-安装包与便携版下载) · [快速上手](#-3-分钟快速上手) · [架构与自动更新流程](#-技术架构与自动更新流程) · [常见问题](#-常见问题-faq)
 
 </div>
 
@@ -17,61 +23,155 @@
 
 ---
 
-## ✨ 核心功能亮点
+## 🖼️ 界面预览
 
-### 1. X 下载（博主采集与日期批量下载）
-- **可视化预览视图 / 列表视图**：按 `@用户名` 或主页链接获取博主全部原图、高清 MP4/HLS 视频与 GIF；支持完整缩略图预览、博主头像、视频时长角标、**大图灯箱预览（Lightbox）**与 **`Shift + 点击`** 区间连选。
-- **历史博主侧栏**：自动记录采集过的博主，支持搜索筛选、按单个博主或「全部已拉取」一键切换视图、单条移除、两步防误触「清空历史」以及「清理当前预览列表」。
-- **日期范围、单条推文与批量导入**：支持自定义日期范围与快捷周期（近30天/今年/全部）、开启**深度搜索模式**突破平台时间线游标上限、精准解析单条推文链接（`/status/<id>`），并支持**批量导入**多个博主/推文链接。
-- **三标签页 Windows 友好 Cookie 认证**：拆分为「浏览器登录直读（一键拉起对应浏览器打开 X 登录页 + 一键测试读取 Cookie）」「导入 `cookies.txt`」「Token 快捷粘贴（`auth_token` + `ct0`）」，优雅适配 Windows Chrome/Edge 127+ ABE v20 加密锁，全部凭据经 **Windows DPAPI** 本地加密保管。
-- **实用扩展**：自动跟随 Windows 系统代理（Clash / v2rayN 无需重复填写），支持 FFmpeg 将 X 动图转为真 `.gif`，以及可选同步导出推文正文与元数据（`.txt` + `.meta.json`）。
+### 1. X 下载 — 历史博主侧栏、日期筛选与预览/列表双视图
+<p align="center">
+  <img src="./docs/images/ui-x-downloader.jpg" alt="MediaDownload X 下载界面预览" width="96%" />
+</p>
 
-### 2. Telegram 下载（免登录直连 + 备选代理网站 + MTProto v2）
-- **免登录 / 免 API 轻量直连（默认开箱即用）**：无需申请个人 API 或登录，直接粘贴公开频道单条链接（`t.me/<channel>/<id>`）、区间链接（`100-105`）或公开频道（`@channel`）即可可视化预览并勾选下载图片、相册、GIF 与 `≤ ~20MB` 预览视频。
-- **免登录备选代理 / 解析网站**：默认内置 3 个代理/解析站点并支持手动增删改；镜像站点在应用内自动重试，遇 `>20MB` 大视频或直连失败时自动弹出备选网站面板，点击即自动复制 TG 链接并在浏览器打开。
-- **可选 MTProto v2 完整模式**：支持**真二维码扫码登录**或**手机号 + 验证码 + 两步验证（2FA）**，完整支持已加入的公开/私有群组、频道、话题群（Forum Topics）、**2GB / 4GB（Premium）大视频**及您有合法访问权限的受保护频道离线备份，内置 512KB 真分片断点续传（`.mvresume`）与 `FLOOD_WAIT` 智能退避。
+> 左侧**历史博主**自动沉淀已拉取账号（带高清头像、媒体数角标、快速筛选与一键切换）；支持按日期范围或媒体类型（图片 / 视频 / GIF）过滤、**预览视图 / 列表视图**自由切换、**大图灯箱预览**及 **`Shift + 点击`** 区间连选批量入队。
 
-### 3. 全网流媒体与音频提取（`yt-dlp` + `FFmpeg`）
-- **覆盖 1000+ 非 DRM 网站与 `.m3u8` / `.mpd`**：支持 YouTube、Bilibili、TikTok、Instagram、Twitch、Vimeo 等主流站点及通用 HLS/DASH 流媒体地址，解析过程支持一键停止取消。
-- **音视频自由组合与纯音频无损提取**：支持「视频 + 音频合并」（含 Muxed/HLS 自动回退）、「**仅提取音频**」（`M4A` / `MP3 320k` / `FLAC` / `WAV` + 嵌入封面与元数据）以及「同时保存视频与独立音频」，可选下载中/英 `.srt` 字幕。
-- **播放列表、批量导入与直播录制**：自动展开播放列表/多 P 合集勾选下载、支持多链接**批量导入**、折叠面板支持自定义 `Referer` / `User-Agent`（防 `.m3u8` 403），直播流在 Windows 下通过 `CTRL_BREAK_EVENT` 优雅停止并完整封包 MP4。
+### 2. Telegram 下载 — 免登录直连预览与备选代理/解析网站
+<p align="center">
+  <img src="./docs/images/ui-telegram-guest.jpg" alt="MediaDownload Telegram 免登录模式预览" width="96%" />
+</p>
 
-### 4. Windows 现代化桌面体验
-- **便携版独立本地配置目录**：便携版默认将数据库、加密凭据、缓存与引擎保存在程序同级 **`./config/`**，默认下载保存在 **`./downloads/`**；支持在设置页一键打开或更改并自动迁移配置目录。
-- **订阅与一键增量同步**：支持订阅 X 博主、Telegram 频道与网页播放列表，基于 SQLite 本地去重库实现零重复增量同步。
-- **本地归档库画廊（Vault）**：支持预览视图 / 列表视图按平台与关键词检索全部已下载文件，一键播放、在资源管理器定位（兼容任意自定义/便携目录）或清理记录。
-- **效率与系统集成**：后台剪贴板自动识别浮窗、单任务限速（`KB/s`）、动态并发调控、SQLite 3 秒节流落盘、系统代理穿透缩略图本地缓存（`http://mvproxy.localhost`）、关闭最小化到 Windows 系统托盘、单实例防冲突锁、完成系统通知与可选完成后自动休眠 / 60 秒关机。
-- **开箱即用**：内置中/英双语切换、跟随 Windows 暗/亮色 Fluent 主题、三大外部引擎（`yt-dlp` / `gallery-dl` / `ffmpeg`）一键在线安装/热更新，以及自动脱敏的诊断日志导出。
+> **开箱免登录、无需申请 API**：直接粘贴公开频道单条链接（`t.me/频道/123`）、区间语法（`100-105`）或 `@公开频道`，即可在可视化卡片中勾选下载图片、多图相册与 `≤20MB` 预览视频；遇 `>20MB` 大视频或直连未命中时自动展示**免登录备选代理 / 解析网站**（点击自动复制链接并打开浏览器）。可选登录 **MTProto v2** 解锁私有群 `/c/` 与 `2GB/4GB` 大文件。
+
+### 3. 设置中心 — 三标签页 Cookie 认证、便携版配置目录与自动更新
+<p align="center">
+  <img src="./docs/images/ui-settings-updater.jpg" alt="MediaDownload 设置与自动更新界面预览" width="96%" />
+</p>
+
+> 清晰拆分的**三标签页 Cookie 认证**（浏览器登录直读支持一键拉起浏览器打开 X 登录页并测试读取、导入 `cookies.txt`、Token 快捷粘贴）、便携版 **`./config` 一键打开与安全迁移**，以及**每次启动自动检查更新**（GitHub 直连 → 内置 2 个加速代理站自动回退 → 校验替换旧程序并重启）。
+
+---
+
+## ✨ 核心功能一览
+
+| 模块 | 核心能力 | 登录 / API 需求 |
+| :--- | :--- | :--- |
+| **𝕏 X 下载** | 按博主获取全部原图/高清 MP4/HLS 视频/GIF、单条推文解析、日期范围 + 深度搜索模式、历史博主侧栏、预览/列表双视图 + 灯箱、`Shift+点击` 连选、可选真 `.gif` 转换与 `.txt`/`.json` 元数据导出 | 可选 Cookie（三轨认证：Firefox 直读 / `cookies.txt` / `auth_token`+`ct0`） |
+| **✈️ Telegram（免登录模式）** | 公开消息链接、`100-105` 区间语法、`@公开频道` 列表、图片/多图相册与 `≤20MB` 预览视频可视化勾选下载、**内置 3 个 + 自定义免登录代理/解析网站** | **无需登录、无需 API** |
+| **✈️ Telegram（MTProto 完整模式）** | Go `gotd/td` 引擎、二维码扫码与手机号 + 2FA 登录、私有群 `/c/`、话题群、有合法权限访问的受保护频道、**2GB / 4GB** 大文件、512KB `.mvresume` 真分片断点续传、相册自动补全 | 需在 `my.telegram.org` 免费申请个人 `api_id` / `api_hash` |
+| **🌐 网页流媒体 / 音频** | 覆盖 1000+ 非 DRM 站点（YouTube / Bilibili / TikTok / Instagram / Twitch 等）及 `.m3u8`/`.mpd`，支持音视频合并、**纯音频提取**（`M4A`/`MP3`/`FLAC`/`WAV`）、播放列表勾选、批量导入、解析可中断、直播流优雅封包 | 可选附带本地 Cookie 解锁高画质 |
+| **⚙️ 桌面效率与自动化** | **启动自动检查更新**（GitHub 直连 → 代理镜像回退 → SHA-256 校验 → 删旧换新并重启）、便携版 `./config` + `./downloads`、自动跟随 Windows 系统代理（Clash/v2rayN）、订阅增量同步、本地归档库画廊、剪贴板自动识别、系统托盘、DPAPI 凭据加密 | 内置开箱即用 |
 
 ---
 
 ## 📦 Windows 安装包与便携版下载
 
-前往 [Releases 页面](https://github.com/victorjiax/media-download/releases) 下载最新 Windows x64 构建产物（全部由 GitHub Actions 公开透明构建并附带 `SHA256SUMS.txt`）：
+前往 **[GitHub Releases 最新版本](https://github.com/victorjiax/media-download/releases/latest)** 下载 Windows x64 构建产物（全部由 GitHub Actions 公开透明编译，并附带 `SHA256SUMS.txt` 与 `latest.json`）：
 
-| 分发版本 | 说明 |
-| :--- | :--- |
-| **`MediaDownload_x.y.z_x64-setup.exe`** | 轻量级 Windows NSIS 安装包（支持中/英文安装向导），首次启动可通过内置「引擎管理器」一键在线拉取 `yt-dlp`、`gallery-dl` 与 `ffmpeg`。 |
-| **`MediaDownload_x.y.z_x64_portable_light.zip`** | 绿色免安装轻量便携版（内置 `portable.flag`，所有配置、数据库、加密凭据与引擎保存在同级 `./config/`，下载默认保存于 `./downloads/`，不写注册表）。 |
-| **`MediaDownload_x.y.z_x64_portable_full_offline.zip`** | 全量离线开箱便携版（已在 `./config/engines/` 内置官方未修改的 `yt-dlp.exe`、`gallery-dl.exe`、`ffmpeg.exe` 与第三方开源许可说明）。 |
-
-> **Windows SmartScreen 提示说明**：开源社区构建未购买昂贵的商业 EV 代码签名证书，首次运行可能弹出“Windows 已保护你的电脑”蓝色提示。您可通过 `SHA256SUMS.txt` 核验文件 SHA-256 哈希或查看本仓库公开的 GitHub Actions 构建日志确认文件真实性。
+| 分发版本 | 适用场景 | 配置与下载目录 | 外部引擎 |
+| :--- | :--- | :--- | :--- |
+| **`MediaDownload_x.y.z_x64-setup.exe`** | 标准 Windows 安装（开始菜单 + 卸载项） | `%APPDATA%\MediaDownload\` | 软件内一键下载（支持 GitHub 代理加速） |
+| **`MediaDownload_x.y.z_x64_portable_light.zip`** | 绿色免安装 / U 盘随身携带 | 程序同级 `./config/` 与 `./downloads/` | 软件内一键下载（支持 GitHub 代理加速） |
+| **`MediaDownload_x.y.z_x64_portable_full_offline.zip`** | 离线开箱即用、零额外下载 | 程序同级 `./config/` 与 `./downloads/` | **已预置** `yt-dlp.exe` / `gallery-dl.exe` / `ffmpeg.exe` |
 
 ---
 
-## 🚀 3 分钟上手配置
+## 🚀 3 分钟快速上手
 
-1. **网络代理（自动跟随 / 可选手动）**：MediaDownload 自动读取 Windows 系统代理（如 Clash / v2rayN）；如需单独指定，在「设置 → 网络代理」填入（如 `socks5://127.0.0.1:7890`）并测试连通即可。
-2. **初始化外部引擎（轻量版）**：首次进入点击顶部横幅「一键初始化全部缺失引擎」，自动下载并解压 `yt-dlp`、`gallery-dl`、`ffmpeg`。
-3. **配置 X Cookie**：
-   - 在「设置 → X / 网页登录与 Cookie 认证」中按需选择：**浏览器登录直读**（一键打开对应浏览器登录 X 并测试读取，Firefox 支持直读）、**导入 `cookies.txt`**（拖拽导入），或 **Token 快捷粘贴**（填入 `auth_token` + `ct0`，绕过 Chrome/Edge 127+ ABE 加密锁）。
+1. **网络代理（自动跟随系统）**：MediaDownload 自动读取 Windows 系统代理（Clash / v2rayN 无需重复填写）；如需单独指定，在「设置 → 网络代理」填写（如 `socks5://127.0.0.1:7890`）并测试连通。
+2. **初始化外部引擎（轻量版）**：点击顶部横幅「一键初始化全部缺失引擎」，直连 GitHub 失败时会自动走内置加速代理站拉取 `yt-dlp`、`gallery-dl` 与 `ffmpeg`。
+3. **配置 X Cookie**：进入「设置 → X / 网页登录与 Cookie 认证」：
+   - **浏览器登录直读**：选择浏览器（推荐 Firefox）→ 点击「启动该浏览器打开 X 登录页」→「一键测试读取 Cookie」。
+   - **导入 `cookies.txt` / Token 快捷粘贴**：Windows Chrome / Edge 127+ 推荐使用，完美绕开 ABE v20 加密锁。
 4. **Telegram 下载**：
-   - **免登录直用**：进入 Telegram 页即可直接粘贴公开频道/单条链接解析预览与下载，无需任何 API 凭证；失败时可一键跳转到免登录备选代理/解析网站。
-   - **可选 MTProto 登录**（私有群 `/c/` 及 `2GB/4GB` 大文件）：前往 [my.telegram.org](https://my.telegram.org) 免费申请个人 `api_id` 与 `api_hash` 填入设置页，再扫码登录即可。
+   - **免登录直用**：打开 Telegram 页直接粘贴公开链接即可预览与下载，失败时一键跳转免登录备选代理/解析网站。
+   - **可选 MTProto 登录**：需要下载私有群 `/c/` 或 `2GB/4GB` 大文件时，再前往 [my.telegram.org](https://my.telegram.org) 申请个人 `api_id` 与 `api_hash` 扫码登录。
 
 ---
 
-## 🛠 本地源码构建
+## 🏗️ 技术架构与自动更新流程
+
+### 整体架构
+```mermaid
+flowchart TB
+    UI["React 19 + TypeScript + Tailwind v4\nWin11 Fluent 界面（中/英 · 亮/暗）"] <--> Rust["Tauri 2 核心层（Rust · MIT）\nSQLite · DPAPI · mvproxy · 调度器 · 自更新器 · 托盘"]
+    Rust --> TG["tg-engine.exe（Go + gotd/td · Apache-2.0）\nMTProto v2 · 扫码/2FA · 512KB 分片断点续传"]
+    Rust --> YTDLP["yt-dlp.exe（Unlicense）\n1000+ 全网流媒体 · 播放列表 · .m3u8/.mpd"]
+    Rust --> GDL["gallery-dl.exe（GPL-2.0 外部工具）\nX 博主采集 · 视频预览封面 · 原图提取"]
+    YTDLP --> FF["ffmpeg.exe（外部工具）\n音视频混流 · 无损音频提取 · GIF 调色板"]
+    GDL --> FF
+```
+
+### 启动自动检查更新 & 代理回退自替换流程
+```mermaid
+flowchart LR
+    Start["每次启动软件"] --> Direct["1. 优先直连 GitHub\n(latest.json / Releases API)"]
+    Direct -- "连通" --> Compare{"有更新版本?"}
+    Direct -- "直连失败/超时" --> Mirrors["2. 自动轮询加速代理站\n(ghfast.top → gh-proxy.com → 自定义)"]
+    Mirrors --> Compare
+    Compare -- "发现新版" --> Modal["弹窗提示更新日志"]
+    Modal -- "点击立即更新" --> DL["优先使用命中通道下载\n+ SHA-256 完整性校验"]
+    DL --> Replace["中止活跃任务与 tg-engine → 删除旧程序\n→ 替换为新版（保留 ./config）→ 自动重启"]
+```
+
+---
+
+## 📁 仓库目录导览
+
+```text
+media-download/
+├── src/                         # React 19 + TypeScript + Tailwind v4 前端界面
+│   ├── i18n/                    # 中英双语词典（zh.ts / en.ts）
+│   ├── lib/                     # Tauri IPC 调用封装与格式化工具
+│   ├── pages/                   # X 下载、Telegram、网页流媒体、队列、归档库、设置页
+│   └── types/                   # 与 Rust serde 对齐的 TypeScript 类型定义
+├── src-tauri/                   # Tauri 2 Rust 后端核心（17 项单元测试）
+│   ├── src/
+│   │   ├── config.rs            # 便携版 ./config 解析、迁移保护与 Windows DPAPI 加密
+│   │   ├── updater.rs           # 自动检查更新、GitHub 代理回退、SHA-256 与自替换脚本
+│   │   ├── x_adapter.rs         # gallery-dl 解析、多视频封面精确绑定与浏览器 Cookie 探测
+│   │   ├── tg_adapter.rs        # Telegram 免登录解析器、镜像回退与 Go Sidecar 通信桥
+│   │   ├── web_adapter.rs       # 可中断的 yt-dlp 轨道/播放列表解析器
+│   │   ├── scheduler.rs         # 流式 HTTP + yt-dlp + MTProto 并发下载调度器
+│   │   ├── proxy_media.rs       # 系统代理 HTTP 客户端、SSRF 防护与 mvproxy 缩略图缓存
+│   │   └── engines.rs           # 一键引擎安装管理器（自动复用 GitHub 加速代理回退）
+│   └── tauri.conf.json          # 应用标识、窗口与 NSIS 打包配置
+├── sidecars/tg-engine/          # Go MTProto v2 独立引擎（gotd/td，10 项测试）
+├── docs/images/                 # README 主视觉横幅与界面预览图
+└── .github/workflows/           # 自动化 CI（Ubuntu + Windows）与 Windows 多包发布流水线
+```
+
+---
+
+## ❓ 常见问题 (FAQ)
+
+<details>
+<summary><b>1. Windows 首次运行提示「Windows 已保护你的电脑」（SmartScreen）？</b></summary>
+
+社区开源版本未购买昂贵的商业 EV 代码签名证书，首次运行可能弹出 SmartScreen 提示。您可通过 Releases 页面的 `SHA256SUMS.txt` 核验文件 SHA-256 哈希，或查阅本仓库公开透明的 GitHub Actions 构建日志确认安全。
+</details>
+
+<details>
+<summary><b>2. Chrome / Edge 直读 Cookie 失败（提示 App-Bound Encryption v20）？</b></summary>
+
+Windows 新版 Chrome / Edge 127+ 启用了系统级 `v20` 加密锁阻止外部程序解密 Cookie 库。建议直接在设置页切换至**「导入 cookies.txt」**（配合 *Get cookies.txt LOCALLY* 插件）或**「Token 快捷粘贴」**填入 `auth_token` + `ct0`；如使用 Firefox 可直接读取。
+</details>
+
+<details>
+<summary><b>3. 便携版自动更新或拷到另一台电脑时，配置和已下载文件会丢失吗？</b></summary>
+
+不会。便携版通过同级 `portable.flag` 将所有数据库、加密凭据与引擎保存在 `./config/`，下载文件默认保存在 `./downloads/`。自动更新时脚本仅删除并替换可执行程序与许可文件，**绝不覆盖 `./config/`、`./downloads/` 与 `portable.flag`**。
+</details>
+
+<details>
+<summary><b>4. 为什么 Telegram 免登录模式无法下载 500MB 视频或私有群 `/c/` 链接？</b></summary>
+
+Telegram 官方公开网页预览限制视频直链约 `≤20MB`，且私有群 `/c/` 必须验证成员身份。遇到公开大视频或直连失败时，界面会自动给出**免登录备选代理/解析网站**；下载私有群或 `2GB/4GB` 原画大视频则只需在设置页填入个人 API 并扫码登录 MTProto。
+</details>
+
+---
+
+## 🛠️ 本地源码构建
+
+### 环境依赖
+- **Node.js** 22+ · **Rust** stable (`rustup`) · **Go** 1.26+
+- Windows 需安装 Microsoft C++ Build Tools（WebView2 在 Windows 10/11 已自带）
 
 ```bash
 # 1. 克隆仓库并安装前端依赖
@@ -85,13 +185,12 @@ go test -v ./...
 go build -ldflags="-s -w" -o ../../src-tauri/binaries/tg-engine-x86_64-pc-windows-msvc.exe .
 cd ../..
 
-# 3. 运行 Rust 单元测试
-cd src-tauri && cargo test && cd ..
+# 3. 运行 Rust 单元测试与前端编译检查
+(cd src-tauri && cargo test)
+npm run typecheck && npm run build
 
-# 4. 启动本地开发预览
+# 4. 启动本地开发模式或构建 Windows NSIS 安装包
 npm run tauri dev
-
-# 5. 构建 Windows NSIS 安装包
 npm run tauri build -- --bundles nsis
 ```
 

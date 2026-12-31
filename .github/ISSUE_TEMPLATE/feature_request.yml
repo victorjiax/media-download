@@ -1,0 +1,23 @@
+name: Feature Request / 功能建议
+description: Suggest a new capability or UX improvement for MediaDownload
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: MediaDownload strictly adheres to personal archiving compliance and **does not** accept requests for DRM decryption or paywall circumvention.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case / 使用场景与痛点
+      placeholder: Describe what workflow you want to improve...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution / 期望实现方式
+      placeholder: Describe how you envision this feature working...
+    validations:
+      required: true

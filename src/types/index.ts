@@ -9,6 +9,36 @@ export interface TgProxySite {
   enabled: boolean;
 }
 
+export interface UpdateProxySite {
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  tag: string;
+  hasUpdate: boolean;
+  publishedAt: string;
+  releaseUrl: string;
+  notes: string;
+  assetName: string;
+  downloadUrl: string;
+  sha256: string;
+  assetSize: number;
+  isPortablePackage: boolean;
+  resolvedVia: string;
+}
+
+export interface UpdateProgressPayload {
+  phase: "downloading" | "verified";
+  source: string;
+  percent: number;
+  downloaded: number;
+  total: number;
+}
+
 export interface AppSettings {
   downloadDir: string;
   namingTemplate: string;
@@ -31,6 +61,8 @@ export interface AppSettings {
   cookieBrowser: "firefox" | "chrome" | "edge";
   tgApiId: number | null;
   tgGuestProxies: TgProxySite[];
+  autoCheckUpdates: boolean;
+  updateProxies: UpdateProxySite[];
   customYtdlpPath: string;
   customGallerydlPath: string;
   customFfmpegPath: string;
@@ -48,6 +80,7 @@ export interface ArchiveEntry {
 
 export interface AppBootstrapInfo {
   settings: AppSettings;
+  appVersion: string;
   isPortable: boolean;
   dataDir: string;
   archiveCount: number;

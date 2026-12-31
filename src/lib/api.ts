@@ -13,6 +13,7 @@ import type {
   TgDialogItem,
   TgMediaMessage,
   TgUserInfo,
+  UpdateCheckResult,
   WebInspectResult,
   XCreatorHistory,
   XFetchResult,
@@ -168,6 +169,9 @@ export const api = {
   deleteArchivedEntry: (archiveKey: string, deleteFile: boolean) =>
     invoke<void>("delete_archived_entry", { archiveKey, deleteFile }),
   triggerPowerAction: (action: string) => invoke<void>("trigger_power_action", { action }),
+  checkAppUpdate: () => invoke<UpdateCheckResult>("check_app_update"),
+  downloadAndApplyUpdate: (info: UpdateCheckResult) =>
+    invoke<string>("download_and_apply_update", { info }),
 
   exportSanitizedLogs: () => invoke<string>("export_sanitized_logs"),
 

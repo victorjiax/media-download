@@ -1,7 +1,7 @@
 use crate::config::{AppPaths, AppSettings};
 use crate::db::{Database, DownloadTaskRecord};
 use crate::engines::resolve_engine_path;
-use crate::proxy_media::build_http_client;
+use crate::proxy_media::{apply_media_referer, build_streaming_http_client};
 use crate::tg_adapter::TgSidecar;
 use crate::utils::{dedup_path, render_output_path, sanitize_segment, NamingVars};
 use crate::x_adapter::apply_cookie_args;
@@ -221,6 +221,16 @@ impl DownloadScheduler {
         Ok(())
     }
 
+    /// Sends hard-stop signals to every active download task (e.g. before self-replacing app update).
+    pub async fn stop_all_active(&self) {
+        let mut handles = self.active_handles.lock().await;
+        for (_, mut handle) in handles.drain() {
+            if let Some(tx) = handle.cancel_tx.take() {
+                let _ = tx.send(false);
+            }
+        }
+    }
+
     async fn spawn_worker(
         &self,
         app: AppHandle,
@@ -359,7 +369,7 @@ async fn run_tg_mtproto_download(
     Ok(task.output_path.clone())
 }
 
-/// Direct proxy-aware HTTP streaming download with `.part` resume (for X original images/MP4 direct URLs).
+/// Direct proxy-aware HTTP streaming download with `.part` resume (for X original images/MP4 & TG guest direct URLs).
 async fn run_direct_http_download(
     app: &AppHandle,
     db: &Database,
@@ -377,8 +387,8 @@ async fn run_direct_http_download(
     let part_path = PathBuf::from(format!("{}.part", task.output_path));
     let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
-    let client = build_http_client(&settings.proxy_url)?;
-    let mut req = client.get(&task.source_url);
+    let client = build_streaming_http_client(&settings.proxy_url)?;
+    let mut req = apply_media_referer(client.get(&task.source_url), &task.source_url);
     if existing_len > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
     }
@@ -387,8 +397,7 @@ async fn run_direct_http_download(
     if resp.status().as_u16() == 416 && existing_len > 0 {
         let _ = fs::remove_file(&part_path);
         existing_len = 0;
-        resp = client
-            .get(&task.source_url)
+        resp = apply_media_referer(client.get(&task.source_url), &task.source_url)
             .send()
             .await
             .map_err(|e| format!("HTTP download retry failed: {}", e))?;
