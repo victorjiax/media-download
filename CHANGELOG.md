@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.2.2] - 2026-12-31
+
+### Fixed
+- **Windows Self-Updating & Relaunch Reliability Overhaul** (`updater.rs`, `commands.rs`):
+  - Pre-extracts portable update ZIP packages inside Rust and validates the Windows PE (`MZ`) header of `MediaDownload.exe` *before* exiting.
+  - Writes PowerShell update scripts with **UTF-8 BOM** + CRLF and uses **`-LiteralPath` / .NET File APIs** throughout so Chinese user folders and `[1]` bracket directory names never break.
+  - Fixed mutually exclusive `CREATE_NO_WINDOW | DETACHED_PROCESS` Win32 spawn flags -> replaced with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `-InputFormat None` + null stdio.
+  - Added SQLite WAL flush, runtime cookie wipe, window hide, and a 1.5s hard exit watchdog (`std::process::exit(0)`) + PowerShell `Stop-Process -Force` scoped strictly to `$targetDir\` so zombie processes never lock the executable or `single_instance` mutex.
+  - Implemented **atomic backup -> copy -> size verification -> rollback on error** with a native alert popup if antivirus locks replacement, and reliable visible GUI relaunch (`-WindowStyle Normal` + `explorer.exe` fallback).
+  - Upgraded NSIS installer self-update to pass `/S /D=<installDir>`, auto-fallback to interactive UAC installer when directory is protected (e.g. `Program Files`), and relaunch the newest updated binary.
+- **Windows System Proxy Auto-Forwarding** (`proxy_media.rs`, `x_adapter.rs`, `web_adapter.rs`, `scheduler.rs`, `commands.rs`): Automatically detects Windows `Internet Settings` proxy (Clash/v2rayN) and normalizes bare `host:port` strings so `gallery-dl`, `yt-dlp`, `tg-engine`, and `reqwest` all work seamlessly out of the box.
+- **FFmpeg GitHub + Proxy Mirror Acceleration** (`engines.rs`): One-click FFmpeg installation now tries GitHub `BtbN/FFmpeg-Builds` + configured GitHub acceleration mirrors before falling back to `gyan.dev`.
+- **Clipboard Startup Baseline** (`clipboard.rs`): Pre-seeds existing clipboard content on startup so old links copied before launch never trigger false popups.
+- **Portable Drive Auto-Recovery** (`lib.rs`): Automatically recovers `download_dir` to `<exe_dir>/downloads` when a portable folder is moved to a new drive/PC.
+
+### Added
+- **X Batch Import Resilience & Live Progress** (`XPage.tsx`): Isolates per-creator failures during batch fetch and shows real-time `(i/N)` progress.
+- **Updater UX & Distribution Polish** (`App.tsx`, `SettingsPage.tsx`, `release.yml`, `README*.md`): Added **Skip This Version**, **Open Update Log**, Windows SmartScreen first-run guidance, and structured bilingual GitHub Release tables.
+
+---
+
 ## [v1.2.1] - 2026-12-31
 
 ### Fixed

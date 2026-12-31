@@ -998,6 +998,13 @@ export function SettingsPage({
               </button>
             )}
             <button
+              onClick={() => api.openUpdateLog().catch((e) => onNotify(String(e)))}
+              className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-muted hover:text-fg cursor-pointer flex items-center gap-1"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>{t.updater.openUpdateLog}</span>
+            </button>
+            <button
               onClick={async () => {
                 const res = await onCheckUpdateNow();
                 if (res) setLastUpdateCheck(res);

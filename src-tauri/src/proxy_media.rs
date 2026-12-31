@@ -25,7 +25,8 @@ pub fn build_http_client(proxy_url: &str) -> Result<Client, String> {
 
     let trimmed = proxy_url.trim();
     if !trimmed.is_empty() {
-        let proxy = Proxy::all(trimmed).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+        let normalized = parse_windows_proxy_server(trimmed).unwrap_or_else(|| trimmed.to_string());
+        let proxy = Proxy::all(&normalized).map_err(|e| format!("Invalid proxy URL: {}", e))?;
         builder = builder.proxy(proxy);
     }
 
@@ -42,11 +43,107 @@ pub fn build_streaming_http_client(proxy_url: &str) -> Result<Client, String> {
 
     let trimmed = proxy_url.trim();
     if !trimmed.is_empty() {
-        let proxy = Proxy::all(trimmed).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+        let normalized = parse_windows_proxy_server(trimmed).unwrap_or_else(|| trimmed.to_string());
+        let proxy = Proxy::all(&normalized).map_err(|e| format!("Invalid proxy URL: {}", e))?;
         builder = builder.proxy(proxy);
     }
 
     builder.build().map_err(|e| format!("Build streaming HTTP client failed: {}", e))
+}
+
+/// Normalizes a Windows Internet Settings `ProxyServer` string (e.g. `127.0.0.1:7890`,
+/// `http=127.0.0.1:7890;https=127.0.0.1:7890`, or `socks=127.0.0.1:10808`) into a URL.
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        let mut socks_val = None;
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match key.as_str() {
+                    "https" => https_val = Some(val.to_string()),
+                    "http" => http_val = Some(val.to_string()),
+                    "socks" => socks_val = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(v) = https_val.or(http_val) {
+            return Some(if v.contains("://") { v } else { format!("http://{}", v) });
+        }
+        if let Some(v) = socks_val {
+            return Some(if v.contains("://") { v } else { format!("socks5://{}", v) });
+        }
+        return None;
+    }
+    Some(format!("http://{}", trimmed))
+}
+
+/// Resolves the effective proxy URL for child tools (`gallery-dl`, `yt-dlp`, `tg-engine`).
+/// Uses explicit `settings.proxy_url` first, then standard env vars, then Windows system proxy settings.
+pub fn resolve_effective_proxy(explicit_proxy: &str) -> String {
+    let trimmed = explicit_proxy.trim();
+    if !trimmed.is_empty() {
+        return parse_windows_proxy_server(trimmed).unwrap_or_else(|| trimmed.to_string());
+    }
+    for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            let v = val.trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enable_out = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyEnable"])
+            .creation_flags(0x08000000)
+            .output()
+            .ok();
+        let enabled = enable_out
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                s.contains("0x1")
+            })
+            .unwrap_or(false);
+        if enabled {
+            if let Ok(out) = std::process::Command::new("reg")
+                .args(["query", key, "/v", "ProxyServer"])
+                .creation_flags(0x08000000)
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        if line.to_lowercase().contains("proxyserver") {
+                            if let Some(raw_val) = line.split("REG_SZ").nth(1) {
+                                if let Some(url) = parse_windows_proxy_server(raw_val) {
+                                    return url;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 /// Attaches platform-appropriate Referer headers for X/Twitter and Telegram CDNs to avoid HTTP 403.
@@ -235,5 +332,26 @@ mod tests {
         assert!(validate_public_http_url("http://192.168.1.1/").is_err());
         assert!(validate_public_http_url("http://[::1]:9000/").is_err());
         assert!(validate_public_http_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_parse_windows_proxy_server() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:10808").as_deref(),
+            Some("socks5://127.0.0.1:10808")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks5://127.0.0.1:7890").as_deref(),
+            Some("socks5://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
     }
 }

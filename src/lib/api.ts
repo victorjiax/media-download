@@ -173,6 +173,7 @@ export const api = {
   checkAppUpdate: () => invoke<UpdateCheckResult>("check_app_update"),
   downloadAndApplyUpdate: (info: UpdateCheckResult) =>
     invoke<string>("download_and_apply_update", { info }),
+  openUpdateLog: () => invoke<string>("open_update_log"),
 
   exportSanitizedLogs: () => invoke<string>("export_sanitized_logs"),
 

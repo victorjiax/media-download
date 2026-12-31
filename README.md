@@ -73,14 +73,17 @@ Download the latest Windows x64 release from **[GitHub Releases](https://github.
 | **`MediaDownload_x.y.z_x64_portable_light.zip`** | Lightweight green / USB portable use | `./config/` & `./downloads/` beside `.exe` | One-click in-app install (with GitHub proxy fallback) |
 | **`MediaDownload_x.y.z_x64_portable_full_offline.zip`** | Air-gapped / zero-setup instant launch | `./config/` & `./downloads/` beside `.exe` | **Pre-bundled** (`yt-dlp.exe`, `gallery-dl.exe`, `ffmpeg.exe`) |
 
+> [!TIP]
+> **Windows SmartScreen First-Run Note**: Because this is a free open-source personal tool without a commercial EV code-signing certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **"More info → Run anyway"** to proceed. Every release is built transparently via GitHub Actions and can be verified against `SHA256SUMS.txt` using `Get-FileHash <file> -Algorithm SHA256`.
+
 ---
 
 ## 🚀 Quick Start Guide
 
-1. **Network Proxy (Automatic)**: MediaDownload automatically follows your Windows system proxy (e.g., Clash / v2rayN). You can also set an explicit proxy under **Settings → Proxy** (e.g., `socks5://127.0.0.1:7890`) and click **Test Connection**.
-2. **External Engines (Lightweight Builds)**: Click **One-Click Install Missing Engines** on the top banner (or in **Settings → Engine Manager**). Downloads automatically fall back to configured GitHub proxy mirrors if direct GitHub is unreachable.
+1. **Network Proxy (Automatic)**: MediaDownload automatically detects and forwards your Windows system proxy (e.g., Clash / v2rayN) to all sub-engines. You can also set an explicit proxy under **Settings → Proxy** (e.g., `socks5://127.0.0.1:7890`) and click **Test Connection**.
+2. **External Engines (Lightweight Builds)**: Click **One-Click Install Missing Engines** on the top banner (or in **Settings → Engine Manager**). Downloads for `yt-dlp`, `gallery-dl`, and `ffmpeg` automatically fall back to configured GitHub proxy mirrors if direct GitHub is unreachable.
 3. **X (Twitter) Auth**: Open **Settings → X / Web Login & Cookie Auth**:
-   - **Browser Direct Read**: Pick Firefox (recommended), Chrome, or Edge → click **Launch Browser to X Login** → **Test Reading Cookies**.
+   - **Pull from Browser**: Pick Firefox (recommended), Chrome, or Edge → click **Launch Browser to X Login** → **Pull & Save Cookies** to verify `auth_token` and encrypt-persist cookies via Windows DPAPI.
    - **Import `cookies.txt`** or **Quick Token Paste (`auth_token` + `ct0`)**: Recommended for Windows Chrome/Edge 127+ (bypasses App-Bound Encryption v20).
 4. **Telegram Downloads**:
    - **Zero-Login**: Open the **Telegram** tab and paste public links directly — no API setup required.

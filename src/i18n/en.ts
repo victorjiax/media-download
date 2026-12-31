@@ -287,6 +287,8 @@ export const en: Dict = {
     updating: "Downloading & verifying update...",
     applying: "Verified! Replacing old version & restarting...",
     later: "Remind Later",
+    skipVersion: "Skip Version",
+    openUpdateLog: "Update Log",
     openReleasePage: "Open Release Page",
     proxyListTitle: "GitHub Acceleration Proxy Sites (auto-fallback when direct fails)",
     proxyNamePh: "Mirror name (e.g. Custom Mirror)",

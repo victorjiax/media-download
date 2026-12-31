@@ -1,5 +1,6 @@
 use crate::config::AppSettings;
 use crate::engines::resolve_engine_path;
+use crate::proxy_media::resolve_effective_proxy;
 use crate::x_adapter::{apply_cookie_args, diagnose_cookie_stderr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,8 +87,9 @@ pub async fn inspect_web_stream(
         .arg("--no-warnings")
         .arg("--skip-download");
 
-    if !settings.proxy_url.trim().is_empty() {
-        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+    if !eff_proxy.is_empty() {
+        cmd.arg("--proxy").arg(&eff_proxy);
     }
     if req.use_cookies {
         apply_cookie_args(&mut cmd, settings, runtime_cookie_path);

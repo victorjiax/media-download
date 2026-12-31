@@ -73,14 +73,17 @@
 | **`MediaDownload_x.y.z_x64_portable_light.zip`** | 绿色免安装 / U 盘随身携带 | 程序同级 `./config/` 与 `./downloads/` | 软件内一键下载（支持 GitHub 代理加速） |
 | **`MediaDownload_x.y.z_x64_portable_full_offline.zip`** | 离线开箱即用、零额外下载 | 程序同级 `./config/` 与 `./downloads/` | **已预置** `yt-dlp.exe` / `gallery-dl.exe` / `ffmpeg.exe` |
 
+> [!TIP]
+> **Windows SmartScreen 首次运行提示**：本项目为个人免费开源软件，暂未购买商业 EV 代码签名证书。若首次运行 Windows 弹出「Windows 已保护你的电脑」，点击 **「更多信息 → 仍要运行」** 即可。全部构建产物均由 GitHub Actions 公开编译，可通过 PowerShell `Get-FileHash <安装包> -Algorithm SHA256` 与 `SHA256SUMS.txt` 一致性核验。
+
 ---
 
 ## 🚀 3 分钟快速上手
 
-1. **网络代理（自动跟随系统）**：MediaDownload 自动读取 Windows 系统代理（Clash / v2rayN 无需重复填写）；如需单独指定，在「设置 → 网络代理」填写（如 `socks5://127.0.0.1:7890`）并测试连通。
-2. **初始化外部引擎（轻量版）**：点击顶部横幅「一键初始化全部缺失引擎」，直连 GitHub 失败时会自动走内置加速代理站拉取 `yt-dlp`、`gallery-dl` 与 `ffmpeg`。
+1. **网络代理（自动跟随系统）**：MediaDownload 自动读取并向所有子引擎透传 Windows 系统代理（Clash / v2rayN 无需重复填写）；如需单独指定，在「设置 → 网络代理」填写（如 `socks5://127.0.0.1:7890`）并测试连通。
+2. **初始化外部引擎（轻量版）**：点击顶部横幅「一键初始化全部缺失引擎」，`yt-dlp`、`gallery-dl` 与 `ffmpeg` 均已支持直连 GitHub 失败时自动回退内置加速代理站。
 3. **配置 X Cookie**：进入「设置 → X / 网页登录与 Cookie 认证」：
-   - **浏览器登录直读**：选择浏览器（推荐 Firefox）→ 点击「启动该浏览器打开 X 登录页」→「一键测试读取 Cookie」。
+   - **浏览器一键拉取**：选择浏览器（推荐 Firefox）→ 点击「启动该浏览器打开 X 登录页」→「一键拉取并保存 Cookie」，软件会自动校验 `auth_token` 并通过 Windows DPAPI 加密持久化保存，后续抓图无需浏览器常驻。
    - **导入 `cookies.txt` / Token 快捷粘贴**：Windows Chrome / Edge 127+ 推荐使用，完美绕开 ABE v20 加密锁。
 4. **Telegram 下载**：
    - **免登录直用**：打开 Telegram 页直接粘贴公开链接即可预览与下载，失败时一键跳转免登录备选代理/解析网站。

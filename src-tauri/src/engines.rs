@@ -294,12 +294,42 @@ pub async fn download_managed_engine(
         if !cfg!(windows) {
             return Err("On Linux/macOS, please install ffmpeg via your system package manager (e.g. apt install ffmpeg / brew install ffmpeg).".to_string());
         }
-        let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+        let github_ffmpeg =
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+        let mut ff_urls: Vec<String> = vec![github_ffmpeg.to_string()];
+        for p in update_proxies
+            .iter()
+            .filter(|p| p.enabled && is_valid_http_proxy_base(&p.base_url))
+        {
+            let proxied = apply_github_proxy(github_ffmpeg, &p.base_url);
+            if !ff_urls.contains(&proxied) {
+                ff_urls.push(proxied);
+            }
+        }
+        ff_urls.push("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip".to_string());
+
         let zip_tmp = engines_dir.join("ffmpeg-download.zip.tmp");
-        let sha = stream_download_to_file(app, engine_name, url, proxy_url, &zip_tmp).await?;
-        if let Err(e) = validate_binary_header(&zip_tmp, true) {
-            let _ = fs::remove_file(&zip_tmp);
-            return Err(e);
+        let mut sha = String::new();
+        let mut last_err = String::new();
+        for url in &ff_urls {
+            match stream_download_to_file(app, engine_name, url, proxy_url, &zip_tmp).await {
+                Ok(h) => {
+                    if let Err(e) = validate_binary_header(&zip_tmp, true) {
+                        let _ = fs::remove_file(&zip_tmp);
+                        last_err = format!("{} ({})", e, url);
+                        continue;
+                    }
+                    sha = h;
+                    break;
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&zip_tmp);
+                    last_err = format!("{} ({})", e, url);
+                }
+            }
+        }
+        if sha.is_empty() {
+            return Err(format!("Failed to download ffmpeg from all sources: {}", last_err));
         }
 
         let zip_file = fs::File::open(&zip_tmp).map_err(|e| e.to_string())?;

@@ -1,6 +1,7 @@
 use crate::config::AppSettings;
 use crate::db::XMediaItem;
 use crate::engines::resolve_engine_path;
+use crate::proxy_media::resolve_effective_proxy;
 use crate::utils::{inspect_netscape_cookies, normalize_netscape_cookies, XCookieSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -387,8 +388,9 @@ pub async fn fetch_x_creator_media(
 
     let mut cmd = Command::new(&gdl);
     cmd.arg("--dump-json");
-    if !settings.proxy_url.trim().is_empty() {
-        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+    if !eff_proxy.is_empty() {
+        cmd.arg("--proxy").arg(&eff_proxy);
     }
     apply_cookie_args(&mut cmd, settings, runtime_cookie_path);
 
@@ -535,8 +537,9 @@ pub async fn extract_and_verify_browser_cookies(
             .arg(browser)
             .arg("--cookies-export")
             .arg(&tmp_path);
-        if !settings.proxy_url.trim().is_empty() {
-            cmd.arg("--proxy").arg(settings.proxy_url.trim());
+        let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+        if !eff_proxy.is_empty() {
+            cmd.arg("--proxy").arg(&eff_proxy);
         }
         cmd.arg("https://x.com/X/media");
         #[cfg(windows)]
@@ -571,8 +574,9 @@ pub async fn extract_and_verify_browser_cookies(
                 .arg(browser)
                 .arg("--cookies")
                 .arg(&tmp_path);
-            if !settings.proxy_url.trim().is_empty() {
-                cmd.arg("--proxy").arg(settings.proxy_url.trim());
+            let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+            if !eff_proxy.is_empty() {
+                cmd.arg("--proxy").arg(&eff_proxy);
             }
             cmd.arg("https://x.com/X");
             #[cfg(windows)]

@@ -304,7 +304,15 @@ export function App() {
         const res = await api.checkAppUpdate();
         if (res.hasUpdate) {
           setAvailableUpdate(res);
-          setShowUpdateModal(true);
+          const skippedTag = localStorage.getItem("mv_skipped_update_tag") || "";
+          if (!silent) {
+            if (skippedTag === res.tag) {
+              localStorage.removeItem("mv_skipped_update_tag");
+            }
+            setShowUpdateModal(true);
+          } else if (skippedTag !== res.tag) {
+            setShowUpdateModal(true);
+          }
         } else if (!silent) {
           showToast(`${t.updater.upToDate} (v${res.currentVersion} · ${res.resolvedVia})`);
         }
@@ -779,12 +787,25 @@ export function App() {
               </button>
               <div className="flex items-center gap-2">
                 {!applyingUpdate && (
-                  <button
-                    onClick={() => setShowUpdateModal(false)}
-                    className="px-3 py-2 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
-                  >
-                    {t.updater.later}
-                  </button>
+                  <>
+                    <button
+                      onClick={() => {
+                        if (availableUpdate?.tag) {
+                          localStorage.setItem("mv_skipped_update_tag", availableUpdate.tag);
+                        }
+                        setShowUpdateModal(false);
+                      }}
+                      className="px-2.5 py-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+                    >
+                      {t.updater.skipVersion}
+                    </button>
+                    <button
+                      onClick={() => setShowUpdateModal(false)}
+                      className="px-3 py-2 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer"
+                    >
+                      {t.updater.later}
+                    </button>
+                  </>
                 )}
                 <button
                   onClick={handleApplyUpdate}

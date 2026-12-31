@@ -285,6 +285,8 @@ export const zh = {
     updating: "正在下载并校验更新...",
     applying: "校验通过，正在替换旧程序并重启...",
     later: "稍后提醒",
+    skipVersion: "忽略此版本",
+    openUpdateLog: "更新日志",
     openReleasePage: "浏览器打开发布页",
     proxyListTitle: "GitHub 加速代理站点（直连失败时按顺序自动回退）",
     proxyNamePh: "代理名称（如 自定义加速站）",

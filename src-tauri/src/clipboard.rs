@@ -53,7 +53,12 @@ pub fn classify_supported_url(text: &str) -> Option<DetectedUrlEvent> {
 /// Spawns a lightweight background watcher polling the system clipboard every 900ms when enabled.
 pub fn spawn_clipboard_watcher(app: AppHandle, enabled: Arc<AtomicBool>) {
     std::thread::spawn(move || {
-        let mut last_seen = String::new();
+        // Seed baseline with whatever is already on the clipboard at app startup so old URLs don't pop up
+        let mut last_seen = Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
         loop {
             std::thread::sleep(Duration::from_millis(900));
             if !enabled.load(Ordering::Relaxed) {

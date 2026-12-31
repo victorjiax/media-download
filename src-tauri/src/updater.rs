@@ -527,9 +527,92 @@ pub async fn download_update_package(
     ))
 }
 
-/// Spawns a detached OS updater helper that waits for the current app process to exit,
-/// deletes the old binaries (with retry backoff for AV/handle release), replaces them with the new version
-/// (preserving portable `./config` & `./downloads`), removes temp files, and relaunches `MediaDownload`.
+/// Pre-extracts a portable update ZIP inside Rust before the app exits, verifies that
+/// `MediaDownload.exe` exists with a valid Windows PE (`MZ`) header, and returns the directory
+/// containing the verified executable. Prevents PowerShell `Expand-Archive` failures on Chinese/bracket paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pre_extract_portable_update(zip_path: &Path, stage_dir: &Path) -> Result<PathBuf, String> {
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    fs::create_dir_all(stage_dir).map_err(|e| format!("创建临时解压目录失败: {}", e))?;
+
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解析更新 ZIP 压缩包失败: {}", e))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = stage_dir.join(&rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Locate MediaDownload.exe at root or inside a single nested subfolder
+    let root_exe = stage_dir.join("MediaDownload.exe");
+    let found_dir = if root_exe.exists() {
+        Some(stage_dir.to_path_buf())
+    } else {
+        fs::read_dir(stage_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.join("MediaDownload.exe").exists())
+            })
+    };
+
+    let Some(exe_root) = found_dir else {
+        return Err("更新压缩包中未找到 MediaDownload.exe，已中止更新以避免损坏当前程序。".to_string());
+    };
+    verify_windows_pe_file(&exe_root.join("MediaDownload.exe"), 500_000)?;
+    Ok(exe_root)
+}
+
+/// Validates that a binary exists, exceeds `min_bytes`, and begins with the Windows PE `MZ` signature.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn verify_windows_pe_file(path: &Path, min_bytes: u64) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| format!("无法读取更新文件: {}", e))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len < min_bytes {
+        return Err(format!("更新可执行文件体积异常（仅 {} 字节），已中止替换。", len));
+    }
+    let mut hdr = [0u8; 2];
+    f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    if &hdr != b"MZ" {
+        return Err("更新文件不是有效的 Windows 可执行程序（缺少 MZ 头），已中止替换。".to_string());
+    }
+    Ok(())
+}
+
+/// Writes a PowerShell `.ps1` file with UTF-8 BOM (`EF BB BF`) and CRLF endings so Windows PowerShell 5.1
+/// on Chinese/CJK locales (GBK/CP936) never corrupts non-ASCII user paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn write_ps1_with_utf8_bom(path: &Path, script: &str) -> Result<(), String> {
+    let crlf = script.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut bytes = Vec::with_capacity(3 + crlf.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(crlf.as_bytes());
+    fs::write(path, bytes).map_err(|e| format!("写入更新脚本失败: {}", e))
+}
+
+/// Spawns a reliable Windows updater helper that:
+/// 1. Pre-extracts & verifies portable ZIP inside Rust before exiting.
+/// 2. Writes a UTF-8 BOM `.ps1` script using `-LiteralPath` / .NET File APIs (safe for Chinese & `[1]` paths).
+/// 3. Waits for exit (with `Stop-Process -Force` safety net so no zombie process locks the exe or single-instance mutex).
+/// 4. Performs atomic backup -> copy -> size verification -> rollback on error -> delete old binaries.
+/// 5. Launches the updated GUI with `-WindowStyle Normal` + `explorer.exe` fallback.
 pub fn spawn_self_replace_updater(
     downloaded_pkg: &Path,
     is_portable_package: bool,
@@ -538,11 +621,13 @@ pub fn spawn_self_replace_updater(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
 
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let pid = std::process::id();
         let script_path = std::env::temp_dir().join(format!("mediadownload_update_{}.ps1", pid));
-        let log_path = std::env::temp_dir().join("mediadownload_update.log");
+        let log_path = paths.logs_dir.join("updater.log");
+        let _ = fs::create_dir_all(&paths.logs_dir);
 
         let ps_escape = |p: &Path| p.to_string_lossy().replace('\'', "''");
         let pkg_s = ps_escape(downloaded_pkg);
@@ -552,73 +637,256 @@ pub fn spawn_self_replace_updater(
         let log_s = ps_escape(&log_path);
 
         let script = if is_portable_package {
+            // Pre-extract and verify MediaDownload.exe inside Rust BEFORE exiting!
+            let stage_dir = std::env::temp_dir().join(format!("mediadownload_stage_{}", pid));
+            let stage_root = pre_extract_portable_update(downloaded_pkg, &stage_dir)?;
+            let stage_dir_s = ps_escape(&stage_dir);
+            let stage_root_s = ps_escape(&stage_root);
+
             format!(
                 r#"$ErrorActionPreference = 'Continue'
 $log = '{log_s}'
-function Write-Log([string]$m) {{ Add-Content -Path $log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $m) }}
-function Retry-Op([scriptblock]$Action, [string]$Label) {{
-  for ($try = 1; $try -le 10; $try++) {{
+function Write-Log([string]$m) {{
+  try {{ Add-Content -LiteralPath $log -Encoding UTF8 -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $m) }} catch {{}}
+}}
+function Show-UpdateAlert([string]$msg) {{
+  try {{
+    $ws = New-Object -ComObject WScript.Shell
+    [void]$ws.Popup($msg, 0, 'MediaDownload Updater', 48)
+  }} catch {{}}
+}}
+function Retry-Op([scriptblock]$Action, [string]$Label, [int]$MaxTries = 15) {{
+  for ($try = 1; $try -le $MaxTries; $try++) {{
     try {{ & $Action; return $true }} catch {{
-      Write-Log "Retry $try failed for $Label : $_"
+      Write-Log "Retry $try/$MaxTries failed for $Label : $_"
       Start-Sleep -Milliseconds 500
     }}
   }}
   return $false
 }}
+function Launch-Gui([string]$exePath, [string]$workDir) {{
+  Write-Log "Launching GUI: $exePath (cwd=$workDir)"
+  $launched = $false
+  try {{
+    $p = Start-Process -FilePath $exePath -WorkingDirectory $workDir -WindowStyle Normal -PassThru -ErrorAction Stop
+    Start-Sleep -Milliseconds 1800
+    if ($p -and (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) {{
+      $launched = $true
+    }} elseif (Get-Process -Name 'MediaDownload' -ErrorAction SilentlyContinue) {{
+      $launched = $true
+    }}
+  }} catch {{
+    Write-Log "Start-Process failed: $_"
+  }}
+  if (-not $launched) {{
+    Write-Log "Fallback launching via explorer.exe: $exePath"
+    try {{ Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $exePath + '"') }} catch {{ Write-Log "Explorer launch failed: $_" }}
+  }}
+}}
 
-Write-Log "Starting portable self-update for PID {pid}"
+Write-Log "=== Starting portable self-update for PID {pid} ==="
 $pidToWait = {pid}
-for ($i = 0; $i -lt 50; $i++) {{
+$targetDir = '{exe_dir_s}'
+$oldExe = '{cur_exe_s}'
+$stageDir = '{stage_dir_s}'
+$stageRoot = '{stage_root_s}'
+$pkg = '{pkg_s}'
+
+# 1. Wait for current process to exit cleanly, then force-stop if hung so no lock or single-instance mutex remains
+for ($i = 0; $i -lt 25; $i++) {{
   if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 400
 }}
-Start-Sleep -Milliseconds 600
-
-$pkg = '{pkg_s}'
-$targetDir = '{exe_dir_s}'
-$stageDir = Join-Path $env:TEMP ("mediadownload_stage_" + $pidToWait)
-if (Test-Path $stageDir) {{ Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }}
-Expand-Archive -Path $pkg -DestinationPath $stageDir -Force
-
-# Delete old application executables & docs while preserving ./config, ./downloads, and portable.flag
-$oldFiles = @(
-  'MediaDownload.exe',
-  'MediaVault.exe',
-  'tg-engine.exe',
-  'LICENSE',
-  'DISCLAIMER.md',
-  'THIRD_PARTY_LICENSES.md'
-)
-foreach ($f in $oldFiles) {{
-  $fp = Join-Path $targetDir $f
-  if (Test-Path $fp) {{
-    [void](Retry-Op {{ Remove-Item -Force -ErrorAction Stop $fp }} "delete $f")
-  }}
+if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
+  Write-Log "PID $pidToWait still running after 10s; force stopping"
+  Stop-Process -Id $pidToWait -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
 }}
 
-# Copy new binaries & docs (never overwrite existing config/, downloads/, or portable.flag)
-Get-ChildItem -Path $stageDir -File | ForEach-Object {{
-  if ($_.Name -ieq 'portable.flag' -and (Test-Path (Join-Path $targetDir 'portable.flag'))) {{
-    return
+# Stop any remaining tg-engine / MediaDownload binary strictly inside targetDir\
+try {{
+  $normDir = $targetDir.TrimEnd('\').ToLowerInvariant() + '\'
+  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+    $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normDir)
+  }} | ForEach-Object {{
+    Write-Log "Stopping lingering process $($_.Name) (PID $($_.ProcessId))"
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
   }}
-  $dst = Join-Path $targetDir $_.Name
+}} catch {{}}
+Start-Sleep -Milliseconds 1000
+
+# 2. Atomic swap for MediaDownload.exe (backup -> copy -> verify -> remove backup, or rollback on error)
+$srcMain = Join-Path $stageRoot 'MediaDownload.exe'
+$dstMain = Join-Path $targetDir 'MediaDownload.exe'
+$bakMain = Join-Path $targetDir 'MediaDownload.exe.old'
+$expectedSize = (Get-Item -LiteralPath $srcMain).Length
+$mainOk = $false
+
+if (Test-Path -LiteralPath $bakMain) {{
+  [void](Retry-Op {{ [System.IO.File]::Delete($bakMain) }} 'clean stale .old' 5)
+}}
+if (Test-Path -LiteralPath $dstMain) {{
+  [void](Retry-Op {{ [System.IO.File]::Move($dstMain, $bakMain) }} 'backup old MediaDownload.exe' 15)
+}}
+
+$copied = Retry-Op {{ [System.IO.File]::Copy($srcMain, $dstMain, $true) }} 'copy new MediaDownload.exe' 15
+if ($copied -and (Test-Path -LiteralPath $dstMain) -and ((Get-Item -LiteralPath $dstMain).Length -eq $expectedSize)) {{
+  $mainOk = $true
+  Write-Log "Verified new MediaDownload.exe ($expectedSize bytes)"
+  if (Test-Path -LiteralPath $bakMain) {{
+    [void](Retry-Op {{ [System.IO.File]::Delete($bakMain) }} 'delete MediaDownload.exe.old' 10)
+  }}
+  # Remove renamed old exe if user renamed it (e.g. MediaVault.exe or MediaDownload_old.exe)
+  if ($oldExe -and ($oldExe.ToLowerInvariant() -ne $dstMain.ToLowerInvariant()) -and (Test-Path -LiteralPath $oldExe)) {{
+    [void](Retry-Op {{ [System.IO.File]::Delete($oldExe) }} 'delete renamed old exe' 8)
+  }}
+  $legacyVault = Join-Path $targetDir 'MediaVault.exe'
+  if (Test-Path -LiteralPath $legacyVault) {{
+    [void](Retry-Op {{ [System.IO.File]::Delete($legacyVault) }} 'delete MediaVault.exe' 5)
+  }}
+}} else {{
+  Write-Log "ERROR: Failed to replace MediaDownload.exe; rolling back"
+  if ((Test-Path -LiteralPath $bakMain) -and (-not (Test-Path -LiteralPath $dstMain))) {{
+    try {{ [System.IO.File]::Move($bakMain, $dstMain) }} catch {{}}
+  }}
+  Show-UpdateAlert ("MediaDownload 自动替换失败（可能被安全软件或进程占用）。已自动回滚旧版本。\r\n\r\n已下载更新包位置：\r\n" + $pkg + "\r\n\r\n更新日志：\r\n" + $log)
+  if (Test-Path -LiteralPath $dstMain) {{ Launch-Gui $dstMain $targetDir }}
+  elseif (Test-Path -LiteralPath $oldExe) {{ Launch-Gui $oldExe $targetDir }}
+  Remove-Item -LiteralPath '{self_s}' -Force -ErrorAction SilentlyContinue
+  exit 1
+}}
+
+# 3. Replace sidecar & docs (never overwrite existing config/, downloads/, or portable.flag)
+Get-ChildItem -LiteralPath $stageRoot -File | ForEach-Object {{
+  if ($_.Name -ieq 'MediaDownload.exe') {{ return }}
+  if ($_.Name -ieq 'portable.flag' -and (Test-Path -LiteralPath (Join-Path $targetDir 'portable.flag'))) {{ return }}
   $src = $_.FullName
-  [void](Retry-Op {{ Copy-Item -Path $src -Destination $dst -Force -ErrorAction Stop }} "copy $($_.Name)")
+  $dst = Join-Path $targetDir $_.Name
+  [void](Retry-Op {{ [System.IO.File]::Copy($src, $dst, $true) }} ("copy " + $_.Name) 10)
 }}
 
-# Cleanup downloaded package and temporary extraction staging
-Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-Remove-Item -Force $pkg -ErrorAction SilentlyContinue
-Write-Log "Portable replacement finished; launching updated MediaDownload"
-
-# Relaunch updated MediaDownload
-$newExe = Join-Path $targetDir 'MediaDownload.exe'
-if (Test-Path $newExe) {{
-  Start-Process -FilePath $newExe -WorkingDirectory $targetDir
-}} elseif (Test-Path '{cur_exe_s}') {{
-  Start-Process -FilePath '{cur_exe_s}' -WorkingDirectory $targetDir
+# 4. Cleanup temporary staging & downloaded archive, then relaunch updated GUI
+Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $pkg -Force -ErrorAction SilentlyContinue
+Write-Log "Portable replacement succeeded; relaunching MediaDownload"
+Launch-Gui $dstMain $targetDir
+Remove-Item -LiteralPath '{self_s}' -Force -ErrorAction SilentlyContinue
+"#,
+                pid = pid,
+                pkg_s = pkg_s,
+                exe_dir_s = exe_dir_s,
+                cur_exe_s = cur_exe_s,
+                stage_dir_s = stage_dir_s,
+                stage_root_s = stage_root_s,
+                self_s = self_s,
+                log_s = log_s,
+            )
+        } else {
+            verify_windows_pe_file(downloaded_pkg, 500_000)?;
+            format!(
+                r#"$ErrorActionPreference = 'Continue'
+$log = '{log_s}'
+function Write-Log([string]$m) {{
+  try {{ Add-Content -LiteralPath $log -Encoding UTF8 -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $m) }} catch {{}}
 }}
-Remove-Item -Force '{self_s}' -ErrorAction SilentlyContinue
+function Launch-Gui([string]$exePath, [string]$workDir) {{
+  Write-Log "Launching GUI: $exePath"
+  $launched = $false
+  try {{
+    $p = Start-Process -FilePath $exePath -WorkingDirectory $workDir -WindowStyle Normal -PassThru -ErrorAction Stop
+    Start-Sleep -Milliseconds 1800
+    if ($p -and (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) {{
+      $launched = $true
+    }} elseif (Get-Process -Name 'MediaDownload' -ErrorAction SilentlyContinue) {{
+      $launched = $true
+    }}
+  }} catch {{
+    Write-Log "Start-Process failed: $_"
+  }}
+  if (-not $launched) {{
+    try {{ Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $exePath + '"') }} catch {{}}
+  }}
+}}
+
+Write-Log "=== Starting installer self-update for PID {pid} ==="
+$pidToWait = {pid}
+$installer = '{pkg_s}'
+$oldExe = '{cur_exe_s}'
+$targetDir = '{exe_dir_s}'
+
+for ($i = 0; $i -lt 25; $i++) {{
+  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 400
+}}
+if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
+  Write-Log "PID $pidToWait still running after 10s; force stopping"
+  Stop-Process -Id $pidToWait -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
+}}
+Start-Sleep -Milliseconds 800
+
+$beforeTime = if (Test-Path -LiteralPath $oldExe) {{ (Get-Item -LiteralPath $oldExe).LastWriteTimeUtc }} else {{ [DateTime]::MinValue }}
+
+# Check whether current install directory is writable without UAC elevation
+$canWriteDir = $false
+try {{
+  $probe = Join-Path $targetDir (".upd_probe_" + $pidToWait)
+  [System.IO.File]::WriteAllText($probe, "ok")
+  [System.IO.File]::Delete($probe)
+  $canWriteDir = $true
+}} catch {{
+  Write-Log "Install dir requires elevation: $targetDir"
+}}
+
+$updatedOk = $false
+if ($canWriteDir) {{
+  Write-Log "Running silent NSIS upgrade into: $targetDir"
+  try {{
+    # NSIS requires /D= to be the last parameter without surrounding quotes
+    $argStr = "/S /D=" + $targetDir
+    $proc = Start-Process -FilePath $installer -ArgumentList $argStr -Wait -PassThru -ErrorAction Stop
+    Write-Log ("Silent NSIS exit code: " + $proc.ExitCode)
+    if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $oldExe)) {{
+      $afterTime = (Get-Item -LiteralPath $oldExe).LastWriteTimeUtc
+      if ($afterTime -gt $beforeTime) {{
+        $updatedOk = $true
+      }}
+    }}
+  }} catch {{
+    Write-Log "Silent NSIS failed: $_"
+  }}
+}}
+
+if (-not $updatedOk) {{
+  Write-Log "Launching interactive NSIS installer (supports UAC & custom path)"
+  try {{
+    $proc2 = Start-Process -FilePath $installer -Wait -PassThru -ErrorAction Stop
+    Write-Log ("Interactive NSIS exit code: " + $proc2.ExitCode)
+    if ($proc2.ExitCode -eq 0) {{ $updatedOk = $true }}
+  }} catch {{
+    Write-Log "Interactive NSIS failed: $_"
+  }}
+}}
+
+if ($updatedOk) {{
+  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+}}
+
+Start-Sleep -Milliseconds 1000
+# Relaunch only if installer did not already start MediaDownload
+if (-not (Get-Process -Name 'MediaDownload' -ErrorAction SilentlyContinue)) {{
+  $candidates = @(
+    $oldExe,
+    (Join-Path $env:LOCALAPPDATA 'MediaDownload\MediaDownload.exe'),
+    (Join-Path $env:ProgramFiles 'MediaDownload\MediaDownload.exe')
+  ) | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Sort-Object {{ (Get-Item -LiteralPath $_).LastWriteTimeUtc }} -Descending
+  $best = $candidates | Select-Object -First 1
+  if ($best) {{
+    $bestDir = Split-Path -Parent $best
+    Launch-Gui $best $bestDir
+  }}
+}}
+Remove-Item -LiteralPath '{self_s}' -Force -ErrorAction SilentlyContinue
 "#,
                 pid = pid,
                 pkg_s = pkg_s,
@@ -627,60 +895,18 @@ Remove-Item -Force '{self_s}' -ErrorAction SilentlyContinue
                 self_s = self_s,
                 log_s = log_s,
             )
-        } else {
-            format!(
-                r#"$ErrorActionPreference = 'Continue'
-$log = '{log_s}'
-function Write-Log([string]$m) {{ Add-Content -Path $log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $m) }}
-
-Write-Log "Starting installer self-update for PID {pid}"
-$pidToWait = {pid}
-for ($i = 0; $i -lt 50; $i++) {{
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 400
-}}
-Start-Sleep -Milliseconds 600
-$installer = '{pkg_s}'
-$oldExe = '{cur_exe_s}'
-
-# Run NSIS silent upgrade to replace existing installed version cleanly
-$proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
-if (-not $proc -or $proc.ExitCode -ne 0) {{
-  Write-Log "Silent NSIS exit=$($proc.ExitCode), falling back to interactive installer"
-  Start-Process -FilePath $installer -Wait
-}}
-
-# Clean up downloaded installer after update finishes
-Remove-Item -Force $installer -ErrorAction SilentlyContinue
-Write-Log "Installer update finished; launching updated MediaDownload"
-
-# Relaunch updated MediaDownload
-$candidates = @(
-  $oldExe,
-  (Join-Path $env:LOCALAPPDATA 'MediaDownload\MediaDownload.exe'),
-  (Join-Path $env:ProgramFiles 'MediaDownload\MediaDownload.exe')
-)
-foreach ($c in $candidates) {{
-  if ($c -and (Test-Path $c)) {{
-    Start-Process -FilePath $c
-    break
-  }}
-}}
-Remove-Item -Force '{self_s}' -ErrorAction SilentlyContinue
-"#,
-                pid = pid,
-                pkg_s = pkg_s,
-                cur_exe_s = cur_exe_s,
-                self_s = self_s,
-                log_s = log_s,
-            )
         };
 
-        fs::write(&script_path, script.as_bytes()).map_err(|e| e.to_string())?;
+        write_ps1_with_utf8_bom(&script_path, &script)?;
 
+        // CRITICAL: Never combine CREATE_NO_WINDOW (0x08000000) with DETACHED_PROCESS (0x00000008).
+        // Use CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP + -InputFormat None + null stdio.
         std::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-WindowStyle",
@@ -688,7 +914,10 @@ Remove-Item -Force '{self_s}' -ErrorAction SilentlyContinue
                 "-File",
                 &script_path.to_string_lossy(),
             ])
-            .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000 | 0x00000200)
             .spawn()
             .map_err(|e| format!("Failed to spawn Windows updater script: {}", e))?;
 
@@ -821,5 +1050,46 @@ mod tests {
         assert!(!installer_res.is_portable_package);
         assert_eq!(installer_res.asset_name, "MediaDownload_1.3.0_x64-setup.exe");
         assert_eq!(installer_res.sha256, sha_setup);
+    }
+
+    #[test]
+    fn test_write_ps1_with_utf8_bom_and_pe_check() {
+        let tmp = std::env::temp_dir().join(format!("md_upd_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let ps1 = tmp.join("test.ps1");
+        write_ps1_with_utf8_bom(&ps1, "$p = 'D:\\中文目录\\MediaDownload[1]'\nWrite-Host $p\n").unwrap();
+        let raw = fs::read(&ps1).unwrap();
+        assert_eq!(&raw[0..3], &[0xEF, 0xBB, 0xBF]);
+        assert!(String::from_utf8_lossy(&raw[3..]).contains("\r\n"));
+
+        let fake_exe = tmp.join("fake.exe");
+        let mut pe_bytes = vec![0u8; 600_000];
+        pe_bytes[0] = b'M';
+        pe_bytes[1] = b'Z';
+        fs::write(&fake_exe, &pe_bytes).unwrap();
+        assert!(verify_windows_pe_file(&fake_exe, 500_000).is_ok());
+
+        let bad_exe = tmp.join("bad.exe");
+        fs::write(&bad_exe, b"<html>404</html>").unwrap();
+        assert!(verify_windows_pe_file(&bad_exe, 10).is_err());
+
+        // Also test pre_extract_portable_update end-to-end with a real ZIP archive
+        let zip_path = tmp.join("portable_update.zip");
+        {
+            let zf = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(zf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("MediaDownload.exe", opts).unwrap();
+            zw.write_all(&pe_bytes).unwrap();
+            zw.start_file("portable.flag", opts).unwrap();
+            zw.write_all(b"portable=true\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let stage = tmp.join("stage_out");
+        let extracted_root = pre_extract_portable_update(&zip_path, &stage).unwrap();
+        assert!(extracted_root.join("MediaDownload.exe").exists());
+        assert!(extracted_root.join("portable.flag").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

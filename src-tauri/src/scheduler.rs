@@ -1,7 +1,7 @@
 use crate::config::{AppPaths, AppSettings};
 use crate::db::{Database, DownloadTaskRecord};
 use crate::engines::resolve_engine_path;
-use crate::proxy_media::{apply_media_referer, build_streaming_http_client};
+use crate::proxy_media::{apply_media_referer, build_streaming_http_client, resolve_effective_proxy};
 use crate::tg_adapter::TgSidecar;
 use crate::utils::{dedup_path, render_output_path, sanitize_segment, NamingVars};
 use crate::x_adapter::apply_cookie_args;
@@ -558,8 +558,9 @@ async fn run_ytdlp_download(
     if settings.speed_limit_kbps > 0 {
         cmd.arg("--limit-rate").arg(format!("{}K", settings.speed_limit_kbps));
     }
-    if !settings.proxy_url.trim().is_empty() {
-        cmd.arg("--proxy").arg(settings.proxy_url.trim());
+    let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+    if !eff_proxy.is_empty() {
+        cmd.arg("--proxy").arg(&eff_proxy);
     }
     if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, &paths.engines_dir) {
         if let Some(ff_dir) = ff.parent() {

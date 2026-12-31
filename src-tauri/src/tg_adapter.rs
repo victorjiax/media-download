@@ -641,5 +641,17 @@ mod tests {
         assert_eq!(items[0].thumbnail_url, "https://cdn4.telesco.pe/file/thumb1.jpg");
         assert_eq!(items[1].media_type, "photo");
         assert_eq!(items[1].media_url, "https://cdn4.telesco.pe/file/photo1.jpg");
+
+        let html_unquoted = r#"
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="demo/43">
+            <a class="tgme_widget_message_photo_wrap" style='background-image: url("https://cdn4.telesco.pe/file/photo2.jpg")'></a>
+            <a class="tgme_widget_message_photo_wrap" style="background-image:url(https://cdn4.telesco.pe/file/photo3.jpg)"></a>
+          </div>
+        </div>"#;
+        let (items2, _) = extract_guest_media_from_html(html_unquoted, "demo", "43");
+        assert_eq!(items2.len(), 2);
+        assert_eq!(items2[0].media_url, "https://cdn4.telesco.pe/file/photo2.jpg");
+        assert_eq!(items2[1].media_url, "https://cdn4.telesco.pe/file/photo3.jpg");
     }
 }

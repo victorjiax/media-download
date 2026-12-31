@@ -3,7 +3,7 @@ use crate::config::{
 };
 use crate::db::{Database, DownloadTaskRecord, SubscriptionRecord, XCreatorHistory, XMediaItem};
 use crate::engines::{check_all_engines, download_managed_engine, EngineStatusReport};
-use crate::proxy_media::build_http_client;
+use crate::proxy_media::{build_http_client, resolve_effective_proxy};
 use crate::scheduler::{DownloadScheduler, EnqueueTaskRequest};
 use crate::tg_adapter::{
     inspect_guest_telegram_inputs, inspect_guest_telegram_link, GuestInspectResult, GuestPreviewResult, TgSidecar,
@@ -25,7 +25,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 pub struct AppState {
@@ -565,7 +565,7 @@ fn build_tg_cfg(state: &AppState) -> Result<Value, String> {
         "api_id": api_id,
         "api_hash": api_hash,
         "session_path": state.paths.tg_session_path.to_string_lossy(),
-        "proxy_url": settings.proxy_url,
+        "proxy_url": resolve_effective_proxy(&settings.proxy_url),
     }))
 }
 
@@ -1165,20 +1165,42 @@ pub async fn download_and_apply_update(
         pkg_path.display()
     ));
 
-    // Stop any running downloads and shut down tg-engine sidecar so no binaries are locked on Windows
+    // Stop any running downloads, flush SQLite WAL, wipe plaintext runtime cookie, and shut down tg-engine
     state.scheduler.stop_all_active().await;
     state.tg.shutdown().await;
+    let _ = state.db.checkpoint_wal();
+    let _ = fs::remove_file(&state.paths.runtime_cookie_path);
 
     spawn_self_replace_updater(&pkg_path, info.is_portable_package, &state.paths)?;
-    state.log_line("Spawned self-replacing updater; exiting to complete update...");
+    state.log_line("Spawned self-replacing updater; exiting cleanly to complete update...");
 
     let app_exit = app.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        for (_, win) in app_exit.webview_windows() {
+            let _ = win.hide();
+        }
         app_exit.exit(0);
+    });
+    // Hard watchdog fallback: guarantee the process terminates within 1.5s even if WebView2 or tray stalls
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::process::exit(0);
     });
 
     Ok(source_label)
+}
+
+#[tauri::command]
+pub fn open_update_log(state: State<'_, AppState>) -> Result<String, String> {
+    let log_file = state.paths.logs_dir.join("updater.log");
+    if log_file.exists() {
+        open_local_file(log_file.to_string_lossy().to_string())?;
+        return Ok(log_file.to_string_lossy().to_string());
+    }
+    let _ = fs::create_dir_all(&state.paths.logs_dir);
+    open_local_file(state.paths.logs_dir.to_string_lossy().to_string())?;
+    Ok(state.paths.logs_dir.to_string_lossy().to_string())
 }
 
 // ---- Sanitized Diagnostic Logs ----

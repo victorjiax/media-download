@@ -64,6 +64,7 @@ export function XPage({
   const [confirmClearList, setConfirmClearList] = useState(false);
   const [showBatch, setShowBatch] = useState(false);
   const [batchText, setBatchText] = useState("");
+  const [batchProgress, setBatchProgress] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [visibleCount, setVisibleCount] = useState(60);
   const lastClickedIdxRef = useRef<number | null>(null);
@@ -535,7 +536,8 @@ export function XPage({
                 placeholder={t.batchImport.xPlaceholder}
                 className="w-full p-2.5 rounded-lg bg-bg border border-border font-mono text-xs focus:outline-none focus:border-primary"
               />
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-primary font-mono">{batchProgress}</span>
                 <button
                   disabled={loading}
                   onClick={async () => {
@@ -546,26 +548,48 @@ export function XPage({
                     if (!lines.length) return;
                     setLoading(true);
                     let total = 0;
+                    let okCount = 0;
+                    const failedTargets: string[] = [];
                     try {
-                      for (const line of lines) {
-                        const res = await api.fetchXMedia({
-                          input: line,
-                          dateStart: dateStart || undefined,
-                          dateEnd: dateEnd || undefined,
-                          includeRetweets,
-                          deepSearchMode: deepSearch,
-                          maxItems: 80,
-                        });
-                        total += res.items.length;
+                      for (let i = 0; i < lines.length; i++) {
+                        const line = lines[i];
+                        setBatchProgress(
+                          settings.language === "zh"
+                            ? `正在批量抓取 (${i + 1}/${lines.length}): ${line}`
+                            : `Fetching (${i + 1}/${lines.length}): ${line}`
+                        );
+                        try {
+                          const res = await api.fetchXMedia({
+                            input: line,
+                            dateStart: dateStart || undefined,
+                            dateEnd: dateEnd || undefined,
+                            includeRetweets,
+                            deepSearchMode: deepSearch,
+                            maxItems: 80,
+                          });
+                          total += res.items.length;
+                          okCount += 1;
+                        } catch (err) {
+                          const errStr = String(err);
+                          if (errStr.toLowerCase().includes("canceled")) {
+                            break;
+                          }
+                          failedTargets.push(`${line} (${errStr.slice(0, 60)})`);
+                        }
                       }
                       setActiveCreator("ALL");
                       await refreshHistoryAndCache("ALL");
-                      setShowBatch(false);
-                      setBatchText("");
-                      onNotify(`Batch fetched ${lines.length} targets (${total} items)`);
-                    } catch (e) {
-                      onNotify(String(e));
+                      if (failedTargets.length === 0) {
+                        setShowBatch(false);
+                        setBatchText("");
+                        onNotify(`批量抓取完成：${okCount}/${lines.length} 个账号，共 ${total} 项媒体`);
+                      } else {
+                        onNotify(
+                          `批量抓取完成：成功 ${okCount}/${lines.length}（${total} 项），失败 ${failedTargets.length} 个：${failedTargets[0]}`
+                        );
+                      }
                     } finally {
+                      setBatchProgress("");
                       setLoading(false);
                     }
                   }}

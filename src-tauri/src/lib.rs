@@ -106,12 +106,28 @@ pub fn run() {
     let paths = Arc::new(AppPaths::resolve().expect("Failed to initialize MediaDownload data paths"));
     let db = Arc::new(Database::open(&paths.db_path).expect("Failed to open SQLite database"));
 
-    let settings: AppSettings = db
+    let mut settings: AppSettings = db
         .get_kv("app_settings")
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| AppSettings::default_for_paths(&paths));
+
+    // Portable plug-and-play guard: if moved to a different drive/PC where the old download_dir
+    // cannot be accessed or created, automatically recover to `<exe_dir>/downloads`.
+    if paths.is_portable {
+        let dl_path = PathBuf::from(settings.download_dir.trim());
+        let needs_fallback = settings.download_dir.trim().is_empty()
+            || (!dl_path.exists() && fs::create_dir_all(&dl_path).is_err());
+        if needs_fallback {
+            let fallback_dl = paths.exe_dir.join("downloads");
+            let _ = fs::create_dir_all(&fallback_dl);
+            settings.download_dir = fallback_dl.to_string_lossy().to_string();
+            if let Ok(serialized) = serde_json::to_string(&settings) {
+                let _ = db.set_kv("app_settings", &serialized);
+            }
+        }
+    }
 
     // Hydrate runtime cookie file from DPAPI encrypted secret if present
     if let Some(cookies) = load_secret_file(&paths.secrets_dir, "x_cookies") {
@@ -336,6 +352,7 @@ pub fn run() {
             commands::trigger_power_action,
             commands::check_app_update,
             commands::download_and_apply_update,
+            commands::open_update_log,
             commands::export_sanitized_logs,
         ])
         .build(tauri::generate_context!())
