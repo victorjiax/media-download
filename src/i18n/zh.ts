@@ -59,6 +59,8 @@ export const zh = {
     clearSel: "取消勾选",
     clearList: "清理当前列表",
     confirmClearList: "确认清理？",
+    viewGrid: "预览视图",
+    viewList: "列表视图",
     shiftHint: "支持 Shift+点击 连选",
     previewOpenOriginal: "在浏览器打开原推文",
     emptyList: "当前预览列表为空",

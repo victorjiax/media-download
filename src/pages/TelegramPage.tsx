@@ -1,6 +1,20 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
-import { Download, Link2, Lock, LogIn, LogOut, Plus, QrCode, RefreshCw, ShieldAlert } from "lucide-react";
+import {
+  Download,
+  Film,
+  Image as ImageIcon,
+  LayoutGrid,
+  Link2,
+  List,
+  Lock,
+  LogIn,
+  LogOut,
+  Plus,
+  QrCode,
+  RefreshCw,
+  ShieldAlert,
+} from "lucide-react";
 import type { Dict } from "../i18n";
 import { api, formatBytes, formatDuration, isTauriRuntime } from "../lib/api";
 import type {
@@ -26,6 +40,14 @@ export function TelegramPage({
   onNavigateQueue,
 }: Props) {
   const [mode, setMode] = useState<"groups" | "links">("groups");
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    const saved = localStorage.getItem("mv_tg_view_mode");
+    return saved === "grid" ? "grid" : "list";
+  });
+  const changeViewMode = (m: "list" | "grid") => {
+    setViewMode(m);
+    localStorage.setItem("mv_tg_view_mode", m);
+  };
   const [user, setUser] = useState<TgUserInfo>({ authorized: false });
   const [dialogs, setDialogs] = useState<TgDialogItem[]>([]);
   const [chatQuery, setChatQuery] = useState("");
@@ -397,6 +419,27 @@ export function TelegramPage({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="inline-flex rounded-md bg-bg p-0.5 border border-border">
+                  <button
+                    onClick={() => changeViewMode("grid")}
+                    title={t.x.viewGrid}
+                    className={`p-1 rounded cursor-pointer transition ${
+                      viewMode === "grid" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => changeViewMode("list")}
+                    title={t.x.viewList}
+                    className={`p-1 rounded cursor-pointer transition ${
+                      viewMode === "list" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
                 <select
                   value={mediaFilter}
                   onChange={(e) => {
@@ -457,44 +500,91 @@ export function TelegramPage({
               </div>
             </div>
 
-            <div className="space-y-2 max-h-[460px] overflow-y-auto">
-              {messages.map((m) => {
-                const key = `${m.chat_id}:${m.message_id}`;
-                const checked = selectedIds.has(key);
-                const dur = formatDuration(m.duration);
-                return (
-                  <div
-                    key={key}
-                    onClick={() => toggleMsg(m)}
-                    className={`flex items-center justify-between gap-3 p-3 rounded-lg bg-bg border cursor-pointer transition ${
-                      checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleMsg(m)}
-                        className="w-4 h-4 accent-primary shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium truncate">{m.file_name}</div>
-                        <div className="text-[11px] text-muted mt-0.5 truncate">
+            {viewMode === "list" ? (
+              <div className="space-y-2 max-h-[460px] overflow-y-auto">
+                {messages.map((m) => {
+                  const key = `${m.chat_id}:${m.message_id}`;
+                  const checked = selectedIds.has(key);
+                  const dur = formatDuration(m.duration);
+                  return (
+                    <div
+                      key={key}
+                      onClick={() => toggleMsg(m)}
+                      className={`flex items-center justify-between gap-3 p-3 rounded-lg bg-bg border cursor-pointer transition ${
+                        checked ? "border-primary bg-primary/5" : "border-border hover:border-primary/60"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleMsg(m)}
+                          className="w-4 h-4 accent-primary shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium truncate">{m.file_name}</div>
+                          <div className="text-[11px] text-muted mt-0.5 truncate">
+                            {m.media_type.toUpperCase()}
+                            {dur ? ` · ${dur}` : ""}
+                            {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
+                            {m.caption ? ` · ${m.caption.slice(0, 60)}` : ""}
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-xs font-mono text-muted shrink-0">
+                        {formatBytes(m.size_bytes)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-[460px] overflow-y-auto pr-0.5">
+                {messages.map((m) => {
+                  const key = `${m.chat_id}:${m.message_id}`;
+                  const checked = selectedIds.has(key);
+                  const dur = formatDuration(m.duration);
+                  return (
+                    <div
+                      key={key}
+                      onClick={() => toggleMsg(m)}
+                      className={`rounded-xl bg-bg border overflow-hidden cursor-pointer transition hover:border-primary ${
+                        checked ? "border-primary ring-2 ring-primary/30" : "border-border"
+                      }`}
+                    >
+                      <div className="relative aspect-video bg-secondary/50 flex items-center justify-center">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleMsg(m)}
+                          className="w-4 h-4 accent-primary absolute top-2 left-2 cursor-pointer"
+                        />
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-bg/85 border border-border absolute top-2 right-2">
                           {m.media_type.toUpperCase()}
-                          {dur ? ` · ${dur}` : ""}
-                          {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
-                          {m.caption ? ` · ${m.caption.slice(0, 60)}` : ""}
+                        </span>
+                        {m.media_type === "photo" ? (
+                          <ImageIcon className="w-7 h-7 text-muted" />
+                        ) : (
+                          <Film className="w-7 h-7 text-muted" />
+                        )}
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-bg/85 border border-border absolute bottom-2 right-2">
+                          {dur ? `${dur} · ` : ""}
+                          {formatBytes(m.size_bytes)}
+                        </span>
+                      </div>
+                      <div className="p-2.5 space-y-0.5">
+                        <div className="text-xs font-medium truncate">{m.file_name}</div>
+                        <div className="text-[11px] text-muted truncate">
+                          {m.caption || (m.width && m.height ? `${m.width}×${m.height}` : `#${m.message_id}`)}
                         </div>
                       </div>
                     </div>
-                    <span className="text-xs font-mono text-muted shrink-0">
-                      {formatBytes(m.size_bytes)}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
 
             {activeDialog && nextOffset > 0 && (
               <button

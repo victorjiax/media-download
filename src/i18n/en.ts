@@ -61,6 +61,8 @@ export const en: Dict = {
     clearSel: "Unselect",
     clearList: "Clear Current List",
     confirmClearList: "Confirm Clear?",
+    viewGrid: "Grid Preview",
+    viewList: "List View",
     shiftHint: "Shift+Click for range select",
     previewOpenOriginal: "Open Original Tweet",
     emptyList: "Current preview list is empty",

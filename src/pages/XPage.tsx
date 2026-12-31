@@ -6,6 +6,8 @@ import {
   Eye,
   Film,
   Image as ImageIcon,
+  LayoutGrid,
+  List,
   Plus,
   Search,
   Sparkles,
@@ -37,6 +39,10 @@ export function XPage({
   const [mediaItems, setMediaItems] = useState<XMediaItem[]>([]);
   const [activeCreator, setActiveCreator] = useState<string>("ALL");
   const [historyQuery, setHistoryQuery] = useState("");
+  const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
+    const saved = localStorage.getItem("mv_x_view_mode");
+    return saved === "list" ? "list" : "grid";
+  });
 
   const [inputVal, setInputVal] = useState("");
   const [dateStart, setDateStart] = useState("");
@@ -55,6 +61,11 @@ export function XPage({
   const [batchText, setBatchText] = useState("");
   const [loading, setLoading] = useState(false);
   const lastClickedIdxRef = useRef<number | null>(null);
+
+  const changeViewMode = (mode: "grid" | "list") => {
+    setViewMode(mode);
+    localStorage.setItem("mv_x_view_mode", mode);
+  };
 
   const refreshHistoryAndCache = async (targetCreator?: string) => {
     if (!isTauriRuntime()) return;
@@ -573,6 +584,30 @@ export function XPage({
             <span className="hidden sm:inline text-muted">· {t.x.shiftHint}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Grid Preview / List View Switcher */}
+            <div className="inline-flex rounded-md bg-card p-0.5 border border-border">
+              <button
+                onClick={() => changeViewMode("grid")}
+                title={t.x.viewGrid}
+                className={`px-2 py-1 rounded flex items-center gap-1 cursor-pointer transition ${
+                  viewMode === "grid" ? "bg-primary text-primary-fg font-medium" : "text-muted hover:text-fg"
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.x.viewGrid}</span>
+              </button>
+              <button
+                onClick={() => changeViewMode("list")}
+                title={t.x.viewList}
+                className={`px-2 py-1 rounded flex items-center gap-1 cursor-pointer transition ${
+                  viewMode === "list" ? "bg-primary text-primary-fg font-medium" : "text-muted hover:text-fg"
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.x.viewList}</span>
+              </button>
+            </div>
+
             <button
               onClick={() => setSelectedIds(new Set(filteredMedia.map((m) => m.id)))}
               className="px-2.5 py-1.5 rounded-md bg-card border border-border hover:border-primary cursor-pointer"
@@ -612,13 +647,13 @@ export function XPage({
           </div>
         </div>
 
-        {/* Media Grid */}
+        {/* Media Preview Grid OR Compact List */}
         {filteredMedia.length === 0 ? (
           <div className="py-16 rounded-xl border border-dashed border-border bg-card text-center space-y-1.5">
             <div className="text-sm font-medium text-muted">{t.x.emptyList}</div>
             <div className="text-xs text-muted">{t.x.emptyListHint}</div>
           </div>
-        ) : (
+        ) : viewMode === "grid" ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 select-none">
             {filteredMedia.map((item, idx) => {
               const checked = selectedIds.has(item.id);
@@ -692,6 +727,78 @@ export function XPage({
                       <span>@{item.creatorHandle}</span>
                       <span>{item.date}</span>
                     </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="space-y-1.5 select-none">
+            {filteredMedia.map((item, idx) => {
+              const checked = selectedIds.has(item.id);
+              const dur = formatDuration(item.durationSec);
+              const thumbBroken = failedThumbs.has(item.id);
+              return (
+                <div
+                  key={item.id}
+                  onClick={(e) => handleCardClick(item, idx, e.shiftKey)}
+                  className={`group flex items-center justify-between gap-3 p-2.5 rounded-xl bg-card border cursor-pointer transition hover:border-primary ${
+                    checked ? "border-primary bg-primary/5" : "border-border"
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => handleCardClick(item, idx, false)}
+                      className="w-4 h-4 accent-primary shrink-0 cursor-pointer"
+                    />
+                    <div className="w-14 h-9 rounded-md bg-bg border border-border overflow-hidden flex items-center justify-center shrink-0">
+                      {item.thumbUrl && !thumbBroken ? (
+                        <img
+                          src={proxyThumbUrl(item.thumbUrl)}
+                          alt={item.title}
+                          loading="lazy"
+                          onError={() => setFailedThumbs((prev) => new Set(prev).add(item.id))}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : item.mediaType === "image" ? (
+                        <ImageIcon className="w-4 h-4 text-muted" />
+                      ) : (
+                        <Film className="w-4 h-4 text-muted" />
+                      )}
+                    </div>
+                    <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-secondary text-muted shrink-0">
+                      {item.mediaType.toUpperCase()}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium truncate">
+                        {item.title || `@${item.creatorHandle} #${item.tweetId}`}
+                      </div>
+                      <div className="text-[11px] text-muted font-mono truncate">
+                        @{item.creatorHandle} · {item.date}
+                        {dur ? ` · ${dur}` : ""}
+                        {item.resolution ? ` · ${item.resolution}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.archived && (
+                      <span className="px-1.5 py-0.5 rounded text-[11px] bg-success/20 text-success font-medium">
+                        {t.x.archivedTag}
+                      </span>
+                    )}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPreviewItem(item);
+                      }}
+                      title="Preview"
+                      className="p-1.5 rounded-md bg-secondary border border-border hover:border-primary cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               );

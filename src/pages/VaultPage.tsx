@@ -1,5 +1,16 @@
 import { useEffect, useState } from "react";
-import { Archive, ExternalLink, FolderOpen, RefreshCw, Search, Trash2 } from "lucide-react";
+import {
+  Archive,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  LayoutGrid,
+  List,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n";
 import { api, isTauriRuntime } from "../lib/api";
@@ -15,6 +26,15 @@ export function VaultPage({ t, onNotify }: Props) {
   const [platform, setPlatform] = useState<"ALL" | "X" | "TG" | "WEB">("ALL");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    const saved = localStorage.getItem("mv_vault_view_mode");
+    return saved === "grid" ? "grid" : "list";
+  });
+
+  const changeViewMode = (m: "list" | "grid") => {
+    setViewMode(m);
+    localStorage.setItem("mv_vault_view_mode", m);
+  };
 
   const load = async () => {
     if (!isTauriRuntime()) return;
@@ -34,6 +54,7 @@ export function VaultPage({ t, onNotify }: Props) {
   }, [platform]);
 
   const getFileName = (p: string) => p.split(/[\\/]/).pop() || p;
+  const isImageExt = (p: string) => /\.(jpg|jpeg|png|webp|gif)$/i.test(p);
 
   return (
     <div className="p-4 md:p-5 space-y-4">
@@ -47,6 +68,27 @@ export function VaultPage({ t, onNotify }: Props) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex rounded-lg bg-card p-0.5 border border-border">
+            <button
+              onClick={() => changeViewMode("grid")}
+              title={t.x.viewGrid}
+              className={`p-1.5 rounded-md cursor-pointer transition ${
+                viewMode === "grid" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => changeViewMode("list")}
+              title={t.x.viewList}
+              className={`p-1.5 rounded-md cursor-pointer transition ${
+                viewMode === "list" ? "bg-primary text-primary-fg" : "text-muted hover:text-fg"
+              }`}
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <div className="inline-flex rounded-lg bg-card p-0.5 border border-border">
             {(["ALL", "X", "TG", "WEB"] as const).map((p) => (
               <button
@@ -86,7 +128,7 @@ export function VaultPage({ t, onNotify }: Props) {
         <div className="py-16 rounded-xl border border-dashed border-border bg-card text-center text-xs text-muted">
           {t.vault.empty}
         </div>
-      ) : (
+      ) : viewMode === "list" ? (
         <div className="space-y-2">
           {entries.map((item) => (
             <div
@@ -141,6 +183,70 @@ export function VaultPage({ t, onNotify }: Props) {
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+          {entries.map((item) => (
+            <div
+              key={item.archiveKey}
+              className="bg-card border border-border rounded-xl overflow-hidden flex flex-col text-xs"
+            >
+              <div className="relative aspect-video bg-bg flex items-center justify-center">
+                <span className="px-1.5 py-0.5 rounded bg-card/90 border border-border font-bold absolute top-2 left-2 text-[10px]">
+                  {item.platform}
+                </span>
+                {!item.exists && (
+                  <span className="px-1.5 py-0.5 rounded bg-error/20 text-error absolute top-2 right-2 text-[10px]">
+                    {t.vault.missingFile}
+                  </span>
+                )}
+                {isImageExt(item.localPath) ? (
+                  <ImageIcon className="w-8 h-8 text-muted" />
+                ) : (
+                  <Film className="w-8 h-8 text-muted" />
+                )}
+              </div>
+              <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
+                <div>
+                  <div className="font-medium truncate">{getFileName(item.localPath)}</div>
+                  <div className="text-[11px] text-muted font-mono truncate mt-0.5">
+                    {item.sourceId} · {item.archivedAt.slice(0, 10)}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-border">
+                  <div className="flex items-center gap-1">
+                    {item.exists && (
+                      <>
+                        <button
+                          onClick={() => openPath(item.localPath).catch((e) => onNotify(String(e)))}
+                          className="px-2 py-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
+                        >
+                          {t.vault.openFile}
+                        </button>
+                        <button
+                          onClick={() => revealItemInDir(item.localPath).catch((e) => onNotify(String(e)))}
+                          className="p-1 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
+                          title={t.queue.openFolder}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    onClick={async () => {
+                      await api.deleteArchivedEntry(item.archiveKey, false);
+                      load();
+                    }}
+                    title={t.vault.removeRecord}
+                    className="p-1 rounded bg-secondary border border-border hover:border-error text-muted hover:text-error cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           ))}
