@@ -42,14 +42,21 @@ pub struct TaskHandle {
 
 pub struct DownloadScheduler {
     active_handles: Arc<Mutex<HashMap<String, TaskHandle>>>,
-    semaphore: Arc<Semaphore>,
+    semaphore: std::sync::RwLock<Arc<Semaphore>>,
 }
 
 impl DownloadScheduler {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             active_handles: Arc::new(Mutex::new(HashMap::new())),
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            semaphore: std::sync::RwLock::new(Arc::new(Semaphore::new(max_concurrent.max(1)))),
+        }
+    }
+
+    /// Dynamically updates download concurrency without requiring an app restart.
+    pub fn set_max_concurrent(&self, max_concurrent: usize) {
+        if let Ok(mut guard) = self.semaphore.write() {
+            *guard = Arc::new(Semaphore::new(max_concurrent.max(1)));
         }
     }
 
@@ -169,6 +176,9 @@ impl DownloadScheduler {
             .await;
 
         if let Some(mut task) = db.get_task(task_id)? {
+            if new_status == "canceled" && !task.output_path.is_empty() {
+                let _ = fs::remove_file(format!("{}.part", task.output_path));
+            }
             task.status = new_status.to_string();
             task.speed_bps = 0;
             task.updated_at = Utc::now().to_rfc3339();
@@ -187,7 +197,11 @@ impl DownloadScheduler {
         tg: Arc<TgSidecar>,
         mut task: DownloadTaskRecord,
     ) {
-        let sem = Arc::clone(&self.semaphore);
+        let sem = self
+            .semaphore
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Semaphore::new(3)));
         let handles = Arc::clone(&self.active_handles);
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<bool>();
         handles.lock().await.insert(
@@ -221,10 +235,10 @@ impl DownloadScheduler {
                 "TG" if opts.get("peerType").is_some() => {
                     run_tg_mtproto_download(&app, &paths, &settings, &tg, &task, &opts).await
                 }
-                "X" if task.source_url.starts_with("http")
+                _ if task.source_url.starts_with("http")
                     && opts.get("directMedia").and_then(|v| v.as_bool()).unwrap_or(false) =>
                 {
-                    run_direct_http_download(&app, &db, &settings, &mut task, &opts, &mut cancel_rx).await
+                    run_direct_http_download(&app, &db, &paths.engines_dir, &settings, &mut task, &opts, &mut cancel_rx).await
                 }
                 _ => {
                     run_ytdlp_download(&app, &db, &paths, &settings, &mut task, &opts, &mut cancel_rx).await
@@ -301,6 +315,7 @@ async fn run_tg_mtproto_download(
 async fn run_direct_http_download(
     app: &AppHandle,
     db: &Database,
+    engines_dir: &Path,
     settings: &AppSettings,
     task: &mut DownloadTaskRecord,
     opts: &Value,
@@ -381,7 +396,7 @@ async fn run_direct_http_download(
     // Optional X GIF MP4 -> True .gif conversion via FFmpeg
     let is_gif = opts.get("isGif").and_then(|v| v.as_bool()).unwrap_or(false);
     if is_gif && settings.gif_to_real_gif {
-        if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, Path::new("")) {
+        if let Some(ff) = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, engines_dir) {
             let gif_path = out_path.with_extension("gif");
             let mut ff_cmd = Command::new(ff);
             ff_cmd.args([

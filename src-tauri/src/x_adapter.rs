@@ -34,10 +34,29 @@ pub fn normalize_x_handle(raw: &str) -> String {
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_start_matches("www.")
+        .trim_start_matches("mobile.")
         .trim_start_matches("x.com/")
         .trim_start_matches("twitter.com/")
         .trim_start_matches('@');
-    stripped.split(['/', '?', '#']).next().unwrap_or("").trim().to_string()
+    let first = stripped.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if first.eq_ignore_ascii_case("i") || first.eq_ignore_ascii_case("intent") {
+        return "unknown".to_string();
+    }
+    first.to_string()
+}
+
+/// Detects whether input is a direct single-tweet URL (`https://x.com/<user>/status/<id>`).
+pub fn extract_single_tweet_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let lower = s.to_lowercase();
+    if (lower.contains("x.com/") || lower.contains("twitter.com/")) && lower.contains("/status/") {
+        let clean = s.split(['?', '#']).next().unwrap_or(s);
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            return Some(clean.to_string());
+        }
+        return Some(format!("https://{}", clean));
+    }
+    None
 }
 
 /// Applies cookie arguments to `gallery-dl` or `yt-dlp`.
@@ -74,23 +93,27 @@ pub fn diagnose_cookie_stderr(stderr: &str) -> Option<String> {
     None
 }
 
-/// Fetches a creator's media metadata index via `gallery-dl --dump-json` for preview & selective download.
+/// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
+/// via `gallery-dl --dump-json` for preview & selective download.
 pub async fn fetch_x_creator_media(
     req: &XFetchRequest,
     settings: &AppSettings,
     engines_dir: &Path,
     runtime_cookie_path: &Path,
 ) -> Result<XFetchResult, String> {
+    let single_tweet_url = extract_single_tweet_url(&req.input);
     let handle = normalize_x_handle(&req.input);
     if handle.is_empty() {
-        return Err("Please enter a valid X username or profile URL".to_string());
+        return Err("Please enter a valid X username, profile URL, or tweet URL".to_string());
     }
 
     let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
         .ok_or_else(|| "gallery-dl is not installed yet. Open Settings -> Engine Manager to install it with one click.".to_string())?;
 
-    // Build target URL: SearchTimeline for deep date ranges, or profile /media timeline
-    let target_url = if req.deep_search_mode {
+    // Build target URL: single tweet if `/status/`, SearchTimeline for deep ranges, or profile `/media`
+    let target_url = if let Some(ref tweet_url) = single_tweet_url {
+        tweet_url.clone()
+    } else if req.deep_search_mode {
         let mut q = format!("from:{} filter:media", handle);
         if let Some(s) = &req.date_start {
             if !s.is_empty() {
@@ -117,18 +140,20 @@ pub async fn fetch_x_creator_media(
     // Rate-limit polite delay
     let sleep_sec = (settings.x_request_delay_ms as f64 / 1000.0).max(0.3);
     cmd.arg("-o").arg(format!("extractor.twitter.sleep-request={:.2}", sleep_sec));
-    if req.include_retweets {
-        cmd.arg("-o").arg("extractor.twitter.retweets=true");
-    }
 
-    let limit = if req.max_items == 0 { 120 } else { req.max_items.min(1500) };
-    cmd.arg("--range").arg(format!("1-{}", limit));
+    if single_tweet_url.is_none() {
+        if req.include_retweets {
+            cmd.arg("-o").arg("extractor.twitter.retweets=true");
+        }
+        let limit = if req.max_items == 0 { 120 } else { req.max_items.min(1500) };
+        cmd.arg("--range").arg(format!("1-{}", limit));
 
-    if !req.deep_search_mode {
-        if let Some(start) = &req.date_start {
-            if let Some((y, m, d)) = parse_ymd(start) {
-                cmd.arg("--filter")
-                    .arg(format!("date >= datetime({}, {}, {}) or abort()", y, m, d));
+        if !req.deep_search_mode {
+            if let Some(start) = &req.date_start {
+                if let Some((y, m, d)) = parse_ymd(start) {
+                    cmd.arg("--filter")
+                        .arg(format!("date >= datetime({}, {}, {}) or abort()", y, m, d));
+                }
             }
         }
     }
@@ -288,3 +313,21 @@ fn parse_ymd(date_str: &str) -> Option<(u32, u32, u32)> {
 fn urlencoding_simple(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_single_tweet_vs_profile_detection() {
+        assert_eq!(
+            extract_single_tweet_url("https://x.com/NASA/status/1991021?s=20").as_deref(),
+            Some("https://x.com/NASA/status/1991021")
+        );
+        assert!(extract_single_tweet_url("https://x.com/NASA").is_none());
+        assert!(extract_single_tweet_url("@NASA").is_none());
+        assert_eq!(normalize_x_handle("https://x.com/NASA/status/1991021?s=20"), "NASA");
+        assert_eq!(normalize_x_handle("@SpaceX"), "SpaceX");
+    }
+}
+

@@ -331,11 +331,26 @@ export function WebStreamPage({
           {/* Playlist / Multi-P Checklist */}
           {result.isPlaylist && result.playlistEntries.length > 0 && (
             <div className="pt-3 border-t border-border space-y-2">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold">{t.web.playlistTitle}</span>
-                <span className="font-mono text-muted">
-                  {selectedPlaylistIdx.size} / {result.playlistEntries.length}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-muted">
+                    {selectedPlaylistIdx.size} / {result.playlistEntries.length}
+                  </span>
+                  <button
+                    onClick={async () => {
+                      try {
+                        await api.addSubscription("WEB", result.webpageUrl || url.trim(), result.title);
+                        onNotify(`+ ${result.title}`);
+                      } catch (e) {
+                        onNotify(String(e));
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-secondary border border-border hover:border-success cursor-pointer"
+                  >
+                    + {t.web.subscribePlaylist}
+                  </button>
+                </div>
               </div>
               <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
                 {result.playlistEntries.map((entry) => {

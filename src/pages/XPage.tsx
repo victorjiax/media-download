@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Download,
+  ExternalLink,
+  Eye,
   Film,
   Image as ImageIcon,
   Plus,
@@ -10,7 +13,7 @@ import {
   X as XIcon,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import { api, isTauriRuntime, proxyThumbUrl } from "../lib/api";
+import { api, formatDuration, isTauriRuntime, proxyThumbUrl } from "../lib/api";
 import type { AppSettings, EnqueueTaskRequest, XCreatorHistory, XMediaItem } from "../types";
 
 interface Props {
@@ -44,7 +47,12 @@ export function XPage({
   const [skipArchived, setSkipArchived] = useState(settings.skipArchived);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [failedThumbs, setFailedThumbs] = useState<Set<string>>(new Set());
+  const [previewItem, setPreviewItem] = useState<XMediaItem | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [confirmClearList, setConfirmClearList] = useState(false);
   const [loading, setLoading] = useState(false);
+  const lastClickedIdxRef = useRef<number | null>(null);
 
   const refreshHistoryAndCache = async (targetCreator?: string) => {
     if (!isTauriRuntime()) return;
@@ -70,6 +78,30 @@ export function XPage({
       onConsumePrefill?.();
     }
   }, [prefillUrl, onConsumePrefill]);
+
+  // Escape key closes lightbox modal
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && previewItem) {
+        setPreviewItem(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewItem]);
+
+  // Auto-reset two-step confirm buttons after 3 seconds
+  useEffect(() => {
+    if (!confirmClearHistory) return;
+    const id = setTimeout(() => setConfirmClearHistory(false), 3000);
+    return () => clearTimeout(id);
+  }, [confirmClearHistory]);
+
+  useEffect(() => {
+    if (!confirmClearList) return;
+    const id = setTimeout(() => setConfirmClearList(false), 3000);
+    return () => clearTimeout(id);
+  }, [confirmClearList]);
 
   const filteredCreators = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
@@ -122,6 +154,7 @@ export function XPage({
     setActiveCreator(handle);
     if (handle !== "ALL") setInputVal(handle);
     setSelectedIds(new Set());
+    lastClickedIdxRef.current = null;
   };
 
   const handleRemoveCreator = async (handle: string) => {
@@ -139,6 +172,11 @@ export function XPage({
   };
 
   const handleClearAllHistory = async () => {
+    if (!confirmClearHistory) {
+      setConfirmClearHistory(true);
+      return;
+    }
+    setConfirmClearHistory(false);
     try {
       await api.clearAllXCreators();
       setCreators([]);
@@ -152,6 +190,11 @@ export function XPage({
   };
 
   const handleClearCurrentList = async () => {
+    if (!confirmClearList) {
+      setConfirmClearList(true);
+      return;
+    }
+    setConfirmClearList(false);
     try {
       await api.clearXMediaCache(activeCreator === "ALL" ? undefined : activeCreator);
       setSelectedIds(new Set());
@@ -191,13 +234,23 @@ export function XPage({
     }
   };
 
-  const toggleItem = (id: string) => {
+  // Supports Shift+Click range selection across the grid
+  const handleCardClick = (item: XMediaItem, idx: number, shiftKey: boolean) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (shiftKey && lastClickedIdxRef.current !== null) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        for (let i = start; i <= end; i++) {
+          if (filteredMedia[i]) next.add(filteredMedia[i].id);
+        }
+      } else {
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+      }
       return next;
     });
+    lastClickedIdxRef.current = idx;
   };
 
   const enqueueItems = async (itemsToQueue: XMediaItem[]) => {
@@ -242,10 +295,14 @@ export function XPage({
           </div>
           <button
             onClick={handleClearAllHistory}
-            className="text-xs text-muted hover:text-error transition cursor-pointer flex items-center gap-1"
+            className={`text-xs transition cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded ${
+              confirmClearHistory
+                ? "bg-error text-white font-semibold"
+                : "text-muted hover:text-error"
+            }`}
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>{t.x.clearHistory}</span>
+            <span>{confirmClearHistory ? t.x.confirmClearHistory : t.x.clearHistory}</span>
           </button>
         </div>
 
@@ -450,6 +507,7 @@ export function XPage({
             <span className="px-2 py-0.5 rounded bg-secondary font-mono text-muted">
               {filteredMedia.length}
             </span>
+            <span className="hidden sm:inline text-muted">· {t.x.shiftHint}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -480,9 +538,13 @@ export function XPage({
             </button>
             <button
               onClick={handleClearCurrentList}
-              className="px-2.5 py-1.5 rounded-md bg-card border border-border text-error hover:border-error cursor-pointer"
+              className={`px-2.5 py-1.5 rounded-md border cursor-pointer transition ${
+                confirmClearList
+                  ? "bg-error text-white border-error font-semibold"
+                  : "bg-card border-border text-error hover:border-error"
+              }`}
             >
-              {t.x.clearList}
+              {confirmClearList ? t.x.confirmClearList : t.x.clearList}
             </button>
           </div>
         </div>
@@ -494,23 +556,26 @@ export function XPage({
             <div className="text-xs text-muted">{t.x.emptyListHint}</div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-            {filteredMedia.map((item) => {
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 select-none">
+            {filteredMedia.map((item, idx) => {
               const checked = selectedIds.has(item.id);
+              const dur = formatDuration(item.durationSec);
+              const thumbBroken = failedThumbs.has(item.id);
               return (
                 <div
                   key={item.id}
-                  onClick={() => toggleItem(item.id)}
-                  className={`rounded-xl bg-card border overflow-hidden cursor-pointer transition hover:border-primary ${
+                  onClick={(e) => handleCardClick(item, idx, e.shiftKey)}
+                  className={`group rounded-xl bg-card border overflow-hidden cursor-pointer transition hover:border-primary ${
                     checked ? "border-primary ring-2 ring-primary/30" : "border-border"
                   }`}
                 >
                   <div className="relative aspect-video bg-bg flex items-center justify-center overflow-hidden">
-                    {item.thumbUrl ? (
+                    {item.thumbUrl && !thumbBroken ? (
                       <img
                         src={proxyThumbUrl(item.thumbUrl)}
                         alt={item.title}
                         loading="lazy"
+                        onError={() => setFailedThumbs((prev) => new Set(prev).add(item.id))}
                         className="w-full h-full object-cover"
                       />
                     ) : item.mediaType === "image" ? (
@@ -523,20 +588,35 @@ export function XPage({
                         type="checkbox"
                         checked={checked}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleItem(item.id)}
+                        onChange={() => handleCardClick(item, idx, false)}
                         className="w-4 h-4 accent-primary cursor-pointer"
                       />
                       <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-bg/85 border border-border">
                         {item.mediaType.toUpperCase()}
                       </span>
                     </div>
-                    {item.archived && (
-                      <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded text-[11px] bg-success/20 text-success font-medium">
-                        {t.x.archivedTag}
-                      </span>
-                    )}
-                    {item.resolution && (
+
+                    <div className="absolute top-2 right-2 flex items-center gap-1">
+                      {item.archived && (
+                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-success/20 text-success font-medium">
+                          {t.x.archivedTag}
+                        </span>
+                      )}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPreviewItem(item);
+                        }}
+                        title="Preview"
+                        className="p-1 rounded-md bg-bg/85 border border-border text-fg opacity-80 group-hover:opacity-100 hover:border-primary cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {(dur || item.resolution) && (
                       <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded text-[11px] font-mono bg-bg/85 border border-border">
+                        {dur ? `${dur}${item.resolution ? " · " : ""}` : ""}
                         {item.resolution}
                       </span>
                     )}
@@ -575,6 +655,83 @@ export function XPage({
             <Download className="w-3.5 h-3.5" />
             <span>{t.x.enqueueSelected}</span>
           </button>
+        </div>
+      )}
+
+      {/* Lightbox Full-Size Media & Tweet Detail Modal */}
+      {previewItem && (
+        <div
+          onClick={() => setPreviewItem(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-card border border-border rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+          >
+            <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0 text-xs">
+                <span className="font-semibold">@{previewItem.creatorHandle}</span>
+                <span className="text-muted font-mono">{previewItem.date}</span>
+                {previewItem.resolution && (
+                  <span className="px-1.5 py-0.5 rounded bg-secondary font-mono text-muted">
+                    {previewItem.resolution}
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => setPreviewItem(null)}
+                className="p-1 rounded hover:bg-secondary text-muted hover:text-fg cursor-pointer"
+              >
+                <XIcon className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-bg flex items-center justify-center max-h-[55vh] overflow-hidden p-2">
+              {previewItem.thumbUrl ? (
+                <img
+                  src={proxyThumbUrl(
+                    previewItem.mediaType === "image" ? previewItem.mediaUrl : previewItem.thumbUrl
+                  )}
+                  alt={previewItem.title}
+                  className="max-h-[52vh] max-w-full object-contain rounded"
+                />
+              ) : (
+                <Film className="w-12 h-12 text-muted my-12" />
+              )}
+            </div>
+
+            <div className="p-4 space-y-3 border-t border-border">
+              <p className="text-xs leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto">
+                {previewItem.title || `#${previewItem.tweetId}`}
+              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <button
+                  onClick={() => {
+                    const tweetUrl = `https://x.com/${previewItem.creatorHandle}/status/${previewItem.tweetId}`;
+                    if (isTauriRuntime()) {
+                      openUrl(tweetUrl).catch(() => {});
+                    } else {
+                      window.open(tweetUrl, "_blank");
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{t.x.previewOpenOriginal}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    enqueueItems([previewItem]);
+                    setPreviewItem(null);
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-primary text-primary-fg font-semibold hover:opacity-90 cursor-pointer flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.x.enqueueSelected}</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

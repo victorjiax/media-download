@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, Download, FileText, RefreshCw, ShieldCheck, Upload } from "lucide-react";
+import { CheckCircle2, Download, FileText, FolderOpen, RefreshCw, ShieldCheck, Upload } from "lucide-react";
 import type { Dict } from "../i18n";
 import { api, isTauriRuntime } from "../lib/api";
 import type { AppSettings, EngineStatusReport, Lang, ThemeMode } from "../types";
@@ -12,6 +12,7 @@ interface Props {
   hasTgApiHash: boolean;
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onRefreshBootstrap: () => Promise<void>;
+  onEnginesChanged?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -22,6 +23,7 @@ export function SettingsPage({
   hasTgApiHash,
   onSaveSettings,
   onRefreshBootstrap,
+  onEnginesChanged,
   onNotify,
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -31,6 +33,7 @@ export function SettingsPage({
   const [tgApiHash, setTgApiHash] = useState("");
   const [engines, setEngines] = useState<EngineStatusReport | null>(null);
   const [installingEngine, setInstallingEngine] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -41,6 +44,7 @@ export function SettingsPage({
     if (!isTauriRuntime()) return;
     try {
       setEngines(await api.getEngineStatus());
+      onEnginesChanged?.();
     } catch (e) {
       onNotify(String(e));
     }
@@ -50,15 +54,17 @@ export function SettingsPage({
     loadEngines();
   }, []);
 
-  const handleImportCookieFile = async () => {
+  const handleBrowseDownloadDir = async () => {
+    if (!isTauriRuntime()) return;
     try {
       const selected = await openFileDialog({
+        directory: true,
         multiple: false,
-        filters: [{ name: "Netscape Cookies", extensions: ["txt"] }],
+        defaultPath: draft.downloadDir || undefined,
       });
-      if (!selected || typeof selected !== "string") return;
-      // Read via browser File API or prompt fallback; in Tauri dialog returns path -> ask user to paste or use input
-      onNotify(`Selected: ${selected}`);
+      if (typeof selected === "string" && selected) {
+        setDraft({ ...draft, downloadDir: selected });
+      }
     } catch (e) {
       onNotify(String(e));
     }
@@ -70,7 +76,7 @@ export function SettingsPage({
       const text = await file.text();
       await api.saveXCookiesText(text);
       await onRefreshBootstrap();
-      onNotify("cookies.txt encrypted & saved");
+      onNotify("cookies.txt encrypted & saved (DPAPI)");
     } catch (e) {
       onNotify(String(e));
     }
@@ -148,19 +154,34 @@ export function SettingsPage({
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <label className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg text-xs font-medium hover:opacity-90 cursor-pointer inline-flex items-center gap-1.5">
-              <Upload className="w-3.5 h-3.5" />
-              <span>{t.settings.importCookiesBtn}</span>
-              <input
-                type="file"
-                accept=".txt"
-                className="hidden"
-                onChange={(e) => handleFileInputCookies(e.target.files?.[0] || null)}
-              />
-            </label>
-            <button onClick={handleImportCookieFile} className="hidden" />
-          </div>
+          {/* Drag-and-Drop Cookies.txt Dropzone */}
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const file = e.dataTransfer.files?.[0] || null;
+              handleFileInputCookies(file);
+            }}
+            className={`mt-1 flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-xl border border-dashed text-xs cursor-pointer transition ${
+              dragActive
+                ? "border-primary bg-primary/10 text-primary"
+                : "border-border bg-bg/60 text-muted hover:border-primary hover:text-fg"
+            }`}
+          >
+            <Upload className="w-4 h-4 text-primary" />
+            <span>{t.settings.importCookiesBtn}</span>
+            <input
+              type="file"
+              accept=".txt"
+              className="hidden"
+              onChange={(e) => handleFileInputCookies(e.target.files?.[0] || null)}
+            />
+          </label>
 
           <div className="pt-2 border-t border-border space-y-2">
             <div className="text-xs font-medium">{t.settings.xTokenTitle}</div>
@@ -246,7 +267,6 @@ export function SettingsPage({
             </button>
           </div>
 
-          {/* Proxy Config */}
           <div className="pt-3 border-t border-border space-y-2">
             <div className="text-xs font-semibold">{t.settings.proxyLabel}</div>
             <div className="flex gap-2">
@@ -280,11 +300,20 @@ export function SettingsPage({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div className="space-y-1">
             <label className="text-muted">{t.settings.downloadDir}</label>
-            <input
-              value={draft.downloadDir}
-              onChange={(e) => setDraft({ ...draft, downloadDir: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
-            />
+            <div className="flex gap-2">
+              <input
+                value={draft.downloadDir}
+                onChange={(e) => setDraft({ ...draft, downloadDir: e.target.value })}
+                className="flex-1 px-3 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
+              />
+              <button
+                onClick={handleBrowseDownloadDir}
+                className="px-3 py-2 rounded-lg bg-secondary border border-border hover:border-primary cursor-pointer flex items-center gap-1 shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>{t.settings.browseFolder}</span>
+              </button>
+            </div>
           </div>
           <div className="space-y-1">
             <label className="text-muted">{t.settings.namingTemplate}</label>
@@ -390,7 +419,7 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Row 3: External Engine Manager */}
+      {/* Row 3: External Engine Manager (All 3 engines auto-installable!) */}
       <div className="bg-card border border-border rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -426,7 +455,7 @@ export function SettingsPage({
                   </div>
                   <div className="text-[11px] text-muted mt-0.5 truncate">{eng.license}</div>
                 </div>
-                {(eng.name === "yt-dlp" || eng.name === "gallery-dl") && (
+                {(eng.name === "yt-dlp" || eng.name === "gallery-dl" || eng.name === "ffmpeg") && (
                   <button
                     onClick={() => handleInstallEngine(eng.name)}
                     disabled={installingEngine !== null}

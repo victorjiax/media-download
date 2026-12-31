@@ -193,7 +193,51 @@ pub async fn download_managed_engine(
             }
         }
         "ffmpeg" => {
-            return Err("FFmpeg is distributed as an archive; please download from https://www.gyan.dev/ffmpeg/builds/ or use the Full Offline Portable release.".to_string());
+            if !cfg!(windows) {
+                return Err("On Linux/macOS, please install ffmpeg via your system package manager (e.g. apt install ffmpeg / brew install ffmpeg).".to_string());
+            }
+            let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+            let client = build_http_client(proxy_url)?;
+            let resp = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to fetch ffmpeg archive: {} (check proxy settings)", e))?;
+            if !resp.status().is_success() {
+                return Err(format!("Download ffmpeg failed with HTTP {}", resp.status()));
+            }
+            let zip_bytes = resp.bytes().await.map_err(|e| format!("Read ffmpeg archive failed: {}", e))?;
+            let mut hasher = Sha256::new();
+            hasher.update(&zip_bytes);
+            let sha = hex::encode(hasher.finalize());
+
+            fs::create_dir_all(engines_dir).map_err(|e| e.to_string())?;
+            let cursor = std::io::Cursor::new(zip_bytes);
+            let mut archive = zip::ZipArchive::new(cursor)
+                .map_err(|e| format!("Failed to open ffmpeg zip archive: {}", e))?;
+
+            let mut extracted_ffmpeg = false;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let name = entry.name().to_string();
+                let lower = name.to_lowercase();
+                if lower.ends_with("/ffmpeg.exe") || lower == "ffmpeg.exe" || lower.ends_with("/ffprobe.exe") {
+                    let target_name = if lower.ends_with("ffprobe.exe") { "ffprobe.exe" } else { "ffmpeg.exe" };
+                    let tmp_path = engines_dir.join(format!("{}.tmp", target_name));
+                    let final_path = engines_dir.join(target_name);
+                    let mut out_file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+                    drop(out_file);
+                    fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+                    if target_name == "ffmpeg.exe" {
+                        extracted_ffmpeg = true;
+                    }
+                }
+            }
+            if !extracted_ffmpeg {
+                return Err("ffmpeg.exe was not found inside the downloaded archive".to_string());
+            }
+            return Ok(sha);
         }
         _ => return Err(format!("Unknown engine: {}", engine_name)),
     };

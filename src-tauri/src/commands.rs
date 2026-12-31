@@ -75,6 +75,7 @@ pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Resul
     let serialized = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
     state.db.set_kv("app_settings", &serialized)?;
     state.clipboard_enabled.store(settings.clipboard_watch, Ordering::Relaxed);
+    state.scheduler.set_max_concurrent(settings.max_concurrent_downloads as usize);
     *state.settings.lock().unwrap() = settings;
     state.log_line("Settings updated");
     Ok(())
@@ -398,7 +399,12 @@ pub async fn resume_download_task(app: AppHandle, state: State<'_, AppState>, ta
 }
 
 #[tauri::command]
-pub fn delete_download_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+pub async fn delete_download_task(app: AppHandle, state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    // Always stop any active worker and remove orphan .part file before deleting the record
+    let _ = state
+        .scheduler
+        .stop_task(&app, &state.db, &state.paths, &state.tg, &task_id, false, "canceled")
+        .await;
     state.db.delete_task(&task_id)
 }
 
@@ -454,6 +460,7 @@ pub async fn sync_subscription(
     let settings = state.current_settings();
 
     let mut queued_count: i64 = 0;
+
     if sub.platform == "X" {
         let res = fetch_x_creator_media(
             &XFetchRequest {
@@ -490,7 +497,7 @@ pub async fn sync_subscription(
                     EnqueueTaskRequest {
                         platform: "X".to_string(),
                         engine: if item.media_type == "image" {
-                            "gallery-dl · 原图".to_string()
+                            "gallery-dl · orig".to_string()
                         } else {
                             "direct · MP4".to_string()
                         },
@@ -510,6 +517,142 @@ pub async fn sync_subscription(
                             "isGif": item.media_type == "gif",
                             "caption": item.title
                         }),
+                    },
+                )
+                .await?;
+            if enq.is_some() {
+                queued_count += 1;
+            }
+        }
+        state.db.update_subscription_sync(&sub.id, &newest, queued_count)?;
+    } else if sub.platform == "TG" {
+        let extra: Value = serde_json::from_str(&sub.extra_json).unwrap_or(Value::Null);
+        let peer_type = extra.get("peerType").and_then(|v| v.as_str()).unwrap_or("channel");
+        let chat_id = extra
+            .get("chatId")
+            .and_then(|v| v.as_i64())
+            .or_else(|| sub.source_key.parse::<i64>().ok())
+            .ok_or_else(|| "Invalid Telegram subscription chatId".to_string())?;
+        let access_hash = extra.get("accessHash").and_then(|v| v.as_i64()).unwrap_or(0);
+        let last_msg_id: i64 = sub.last_cursor.parse().unwrap_or(0);
+
+        let resp = state
+            .tg
+            .call(
+                &app,
+                &state.paths.engines_dir,
+                "list_messages",
+                json!({
+                    "peer_type": peer_type,
+                    "chat_id": chat_id,
+                    "access_hash": access_hash,
+                    "offset_id": 0,
+                    "limit": 50,
+                    "media_filter": "all",
+                    "query": "",
+                }),
+            )
+            .await?;
+
+        let mut newest_id = last_msg_id;
+        if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+            for m in items {
+                let msg_id = m.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if msg_id <= last_msg_id {
+                    continue;
+                }
+                let akey = format!("TG:{}:{}", chat_id, msg_id);
+                if state.db.is_archived(&akey)? {
+                    continue;
+                }
+                if msg_id > newest_id {
+                    newest_id = msg_id;
+                }
+                let fname = m
+                    .get("file_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("telegram_media.mp4");
+                let ext = fname.rsplit('.').next().unwrap_or("mp4");
+                let caption = m.get("caption").and_then(|v| v.as_str()).unwrap_or(fname);
+                let enq = state
+                    .scheduler
+                    .enqueue(
+                        app.clone(),
+                        Arc::clone(&state.db),
+                        Arc::clone(&state.paths),
+                        settings.clone(),
+                        Arc::clone(&state.tg),
+                        EnqueueTaskRequest {
+                            platform: "TG".to_string(),
+                            engine: "gotd/td · MTProto".to_string(),
+                            title: fname.to_string(),
+                            author: sub.display_name.clone(),
+                            source_url: format!("tg://{}/{}", chat_id, msg_id),
+                            archive_key: Some(akey),
+                            media_id: msg_id.to_string(),
+                            ext: ext.to_string(),
+                            is_livestream: false,
+                            payload: json!({
+                                "peerType": peer_type,
+                                "chatId": chat_id,
+                                "accessHash": access_hash,
+                                "messageId": msg_id,
+                                "caption": caption
+                            }),
+                        },
+                    )
+                    .await?;
+                if enq.is_some() {
+                    queued_count += 1;
+                }
+            }
+        }
+        state
+            .db
+            .update_subscription_sync(&sub.id, &newest_id.to_string(), queued_count)?;
+    } else if sub.platform == "WEB" {
+        let inspected = inspect_web_stream(
+            &WebInspectRequest {
+                url: sub.source_key.clone(),
+                use_cookies: true,
+                referer: None,
+                user_agent: None,
+                custom_headers: None,
+            },
+            &settings,
+            &state.paths.engines_dir,
+            &state.paths.runtime_cookie_path,
+        )
+        .await?;
+
+        let mut newest = sub.last_cursor.clone();
+        for entry in inspected.playlist_entries.iter().take(40) {
+            let akey = format!("WEB:{}:{}", inspected.site, entry.id);
+            if state.db.is_archived(&akey)? {
+                continue;
+            }
+            if newest.is_empty() {
+                newest = entry.id.clone();
+            }
+            let enq = state
+                .scheduler
+                .enqueue(
+                    app.clone(),
+                    Arc::clone(&state.db),
+                    Arc::clone(&state.paths),
+                    settings.clone(),
+                    Arc::clone(&state.tg),
+                    EnqueueTaskRequest {
+                        platform: "WEB".to_string(),
+                        engine: "yt-dlp + FFmpeg".to_string(),
+                        title: entry.title.clone(),
+                        author: sub.display_name.clone(),
+                        source_url: entry.url.clone(),
+                        archive_key: Some(akey),
+                        media_id: entry.id.clone(),
+                        ext: "mp4".to_string(),
+                        is_livestream: false,
+                        payload: json!({ "mode": "merge", "useCookies": true }),
                     },
                 )
                 .await?;

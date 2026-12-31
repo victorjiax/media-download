@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Download, Link2, Lock, LogIn, LogOut, QrCode, RefreshCw, ShieldAlert } from "lucide-react";
+import QRCode from "qrcode";
+import { Download, Link2, Lock, LogIn, LogOut, Plus, QrCode, RefreshCw, ShieldAlert } from "lucide-react";
 import type { Dict } from "../i18n";
-import { api, formatBytes, isTauriRuntime } from "../lib/api";
+import { api, formatBytes, formatDuration, isTauriRuntime } from "../lib/api";
 import type {
   EnqueueTaskRequest,
   TgDialogItem,
@@ -43,6 +44,9 @@ export function TelegramPage({
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authTab, setAuthTab] = useState<"qr" | "phone">("qr");
   const [qrUrl, setQrUrl] = useState("");
+  const [qrImgData, setQrImgData] = useState("");
+  const [qrExpiresAt, setQrExpiresAt] = useState<number>(0);
+  const [qrRemaining, setQrRemaining] = useState<number>(0);
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
@@ -66,11 +70,24 @@ export function TelegramPage({
     refreshAuth();
     if (!isTauriRuntime()) return;
     const unsubs: Array<() => void> = [];
-    api.listenEvent<{ url: string }>("tg:qr_token", (d) => setQrUrl(d.url)).then((u) => unsubs.push(u));
+    api
+      .listenEvent<{ url: string; expires_at?: number }>("tg:qr_token", async (d) => {
+        setQrUrl(d.url);
+        if (d.expires_at) setQrExpiresAt(d.expires_at);
+        try {
+          const dataUrl = await QRCode.toDataURL(d.url, { width: 220, margin: 2 });
+          setQrImgData(dataUrl);
+        } catch {
+          setQrImgData("");
+        }
+      })
+      .then((u) => unsubs.push(u));
     api
       .listenEvent<{ status: string; error?: string; user?: TgUserInfo }>("tg:qr_status", (d) => {
         if (d.status === "authorized") {
           setShowAuthModal(false);
+          setQrImgData("");
+          setQrUrl("");
           refreshAuth();
           onNotify("Telegram MTProto authorized");
         } else if (d.status === "need_password") {
@@ -83,6 +100,27 @@ export function TelegramPage({
       .then((u) => unsubs.push(u));
     return () => unsubs.forEach((u) => u());
   }, []);
+
+  // QR countdown ticker
+  useEffect(() => {
+    if (!qrExpiresAt || !showAuthModal) return;
+    const tick = () => {
+      const rem = Math.max(0, qrExpiresAt - Math.floor(Date.now() / 1000));
+      setQrRemaining(rem);
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [qrExpiresAt, showAuthModal]);
+
+  // Escape closes auth modal
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && showAuthModal) setShowAuthModal(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showAuthModal]);
 
   useEffect(() => {
     if (prefillUrl) {
@@ -117,6 +155,25 @@ export function TelegramPage({
     setActiveDialog(dlg);
     setSelectedIds(new Set());
     loadMessages(dlg, 0, false);
+  };
+
+  const handleSubscribeDialog = async () => {
+    if (!activeDialog) return;
+    try {
+      await api.addSubscription(
+        "TG",
+        String(activeDialog.id),
+        activeDialog.title,
+        JSON.stringify({
+          peerType: activeDialog.peer_type,
+          chatId: activeDialog.id,
+          accessHash: activeDialog.access_hash,
+        })
+      );
+      onNotify(`+ ${activeDialog.title}`);
+    } catch (e) {
+      onNotify(String(e));
+    }
   };
 
   const toggleMsg = (m: TgMediaMessage) => {
@@ -170,7 +227,6 @@ export function TelegramPage({
     setLoading(true);
     try {
       if (!user.authorized) {
-        // Guest fallback mode: attempt public web preview extraction per link
         const guestReqs: EnqueueTaskRequest[] = [];
         for (const line of lines) {
           const preview = await api.tgGuestPreview(line);
@@ -217,7 +273,6 @@ export function TelegramPage({
 
   return (
     <div className="p-4 md:p-5 space-y-4">
-      {/* Top Mode & Auth Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex rounded-lg bg-card p-1 border border-border text-xs">
           <button
@@ -269,7 +324,6 @@ export function TelegramPage({
         </div>
       </div>
 
-      {/* Guest Mode Warning Banner */}
       {!user.authorized && (
         <div className="rounded-xl p-3.5 bg-warning/10 border border-warning/40 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -287,7 +341,6 @@ export function TelegramPage({
 
       {mode === "groups" ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left: Joined Chats */}
           <div className="lg:col-span-4 bg-card border border-border rounded-xl p-3 space-y-2.5">
             <div className="flex items-center gap-2">
               <input
@@ -333,18 +386,17 @@ export function TelegramPage({
             </div>
           </div>
 
-          {/* Right: Channel Messages */}
           <div className="lg:col-span-8 bg-card border border-border rounded-xl p-4 flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border">
-              <div>
-                <h3 className="font-semibold text-sm">{activeDialog?.title || "—"}</h3>
+              <div className="min-w-0">
+                <h3 className="font-semibold text-sm truncate">{activeDialog?.title || "—"}</h3>
                 <p className="text-xs text-muted mt-0.5">
                   {activeDialog
                     ? `${activeDialog.peer_type} · ${activeDialog.username ? `@${activeDialog.username}` : `/c/${activeDialog.id}`}`
                     : t.tg.searchChats}
                 </p>
               </div>
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
                 <select
                   value={mediaFilter}
                   onChange={(e) => {
@@ -358,6 +410,35 @@ export function TelegramPage({
                   <option value="photo">{t.tg.filterPhoto}</option>
                   <option value="document">{t.tg.filterDoc}</option>
                 </select>
+                {activeDialog && (
+                  <button
+                    onClick={handleSubscribeDialog}
+                    className="px-2.5 py-1.5 rounded-lg bg-secondary border border-border hover:border-success cursor-pointer flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{t.tg.subscribeChat}</span>
+                  </button>
+                )}
+                {messages.length > 0 && (
+                  <>
+                    <button
+                      onClick={() =>
+                        setSelectedIds(new Set(messages.map((m) => `${m.chat_id}:${m.message_id}`)))
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                    >
+                      {t.tg.selectPage}
+                    </button>
+                    {selectedIds.size > 0 && (
+                      <button
+                        onClick={() => setSelectedIds(new Set())}
+                        className="px-2.5 py-1.5 rounded-lg bg-bg border border-border hover:border-primary cursor-pointer"
+                      >
+                        {t.tg.clearSel}
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   onClick={() =>
                     enqueueTgMessages(
@@ -380,6 +461,7 @@ export function TelegramPage({
               {messages.map((m) => {
                 const key = `${m.chat_id}:${m.message_id}`;
                 const checked = selectedIds.has(key);
+                const dur = formatDuration(m.duration);
                 return (
                   <div
                     key={key}
@@ -400,6 +482,7 @@ export function TelegramPage({
                         <div className="text-xs font-medium truncate">{m.file_name}</div>
                         <div className="text-[11px] text-muted mt-0.5 truncate">
                           {m.media_type.toUpperCase()}
+                          {dur ? ` · ${dur}` : ""}
                           {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
                           {m.caption ? ` · ${m.caption.slice(0, 60)}` : ""}
                         </div>
@@ -458,10 +541,16 @@ export function TelegramPage({
         </div>
       )}
 
-      {/* Telegram MTProto Auth Modal */}
+      {/* Telegram MTProto Auth Modal with Scannable QR Code */}
       {showAuthModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+        <div
+          onClick={() => setShowAuthModal(false)}
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-card border border-border rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-sm">{t.tg.authModalTitle}</h3>
               <button
@@ -495,9 +584,16 @@ export function TelegramPage({
             {authTab === "qr" ? (
               <div className="space-y-3 text-center">
                 <p className="text-xs text-muted">{t.tg.qrHint}</p>
-                {qrUrl ? (
-                  <div className="p-3 rounded-xl bg-bg border border-border break-all font-mono text-[11px] select-all">
-                    {qrUrl}
+                {qrImgData ? (
+                  <div className="flex flex-col items-center gap-2">
+                    <div className="p-3 rounded-xl bg-white border border-border shadow-xs inline-block">
+                      <img src={qrImgData} alt="Telegram QR Login" className="w-52 h-52" />
+                    </div>
+                    {qrRemaining > 0 && (
+                      <div className="text-xs text-muted font-mono">
+                        {t.tg.qrExpires} {qrRemaining}s
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <button
@@ -511,8 +607,13 @@ export function TelegramPage({
                     className="w-full py-2.5 rounded-lg bg-primary text-primary-fg text-xs font-semibold cursor-pointer flex items-center justify-center gap-2"
                   >
                     <QrCode className="w-4 h-4" />
-                    <span>{t.tg.authQrTab}</span>
+                    <span>{t.tg.qrGenerate}</span>
                   </button>
+                )}
+                {qrUrl && !qrImgData && (
+                  <div className="p-2 rounded bg-bg border border-border font-mono text-[11px] break-all">
+                    {qrUrl}
+                  </div>
                 )}
               </div>
             ) : (

@@ -55,6 +55,9 @@ export function App() {
   const [toast, setToast] = useState<string>("");
   const [clipboardAlert, setClipboardAlert] = useState<{ url: string; platform: "X" | "TG" | "WEB" } | null>(null);
   const [prefill, setPrefill] = useState<{ target: NavPage; url: string } | null>(null);
+  const [missingEngines, setMissingEngines] = useState<string[]>([]);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [initingEngines, setInitingEngines] = useState(false);
 
   const settings = bootstrap.settings;
   const t = getDict(settings.language);
@@ -64,15 +67,45 @@ export function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 3200);
   }, []);
 
+  const refreshEngineBanner = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const report = await api.getEngineStatus();
+      const missing: string[] = [];
+      if (!report.ytdlp.installed) missing.push("yt-dlp");
+      if (!report.gallerydl.installed) missing.push("gallery-dl");
+      if (!report.ffmpeg.installed) missing.push("ffmpeg");
+      setMissingEngines(missing);
+    } catch {
+      // ignore probe failure
+    }
+  }, []);
+
+  const handleInitMissingEngines = async () => {
+    setInitingEngines(true);
+    try {
+      for (const name of missingEngines) {
+        await api.installEngine(name);
+      }
+      await refreshEngineBanner();
+      showToast(settings.language === "zh" ? "缺失引擎已全部安装完成" : "All missing engines installed");
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setInitingEngines(false);
+    }
+  };
+
   const refreshBootstrap = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
       const info = await api.getBootstrapInfo();
       setBootstrap(info);
+      refreshEngineBanner();
     } catch (e) {
       showToast(String(e));
     }
-  }, [showToast]);
+  }, [showToast, refreshEngineBanner]);
 
   const refreshTasks = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -274,6 +307,39 @@ export function App() {
 
         {/* Main Content */}
         <main className="flex-1 min-w-0 bg-content overflow-y-auto flex flex-col">
+          {settings.disclaimerAccepted && missingEngines.length > 0 && !bannerDismissed && (
+            <div className="mx-4 md:mx-5 mt-3 rounded-xl px-4 py-2.5 bg-primary/10 border border-primary/35 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Download className="w-4 h-4 text-primary shrink-0" />
+                <span className="truncate">
+                  {t.engineBanner.missingPrefix}
+                  <strong className="font-mono">{missingEngines.join(", ")}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={handleInitMissingEngines}
+                  disabled={initingEngines}
+                  className="px-3 py-1 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {initingEngines ? t.engineBanner.initializing : t.engineBanner.initAll}
+                </button>
+                <button
+                  onClick={() => setPage("settings")}
+                  className="px-2.5 py-1 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
+                >
+                  {t.engineBanner.goSettings}
+                </button>
+                <button
+                  onClick={() => setBannerDismissed(true)}
+                  className="text-muted hover:text-fg px-1 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+
           {page === "x" && (
             <XPage
               t={t}
@@ -320,6 +386,7 @@ export function App() {
               hasTgApiHash={bootstrap.hasTgApiHash}
               onSaveSettings={handleSaveSettings}
               onRefreshBootstrap={refreshBootstrap}
+              onEnginesChanged={refreshEngineBanner}
               onNotify={showToast}
             />
           )}

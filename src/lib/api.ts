@@ -46,6 +46,16 @@ export function formatSpeed(bps: number): string {
   return `${formatBytes(bps)}/s`;
 }
 
+export function formatDuration(sec?: number): string {
+  if (!sec || sec <= 0) return "";
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
 export const api = {
   getBootstrapInfo: () => invoke<AppBootstrapInfo>("get_bootstrap_info"),
   saveSettings: (settings: AppSettings) => invoke<void>("save_settings", { settings }),

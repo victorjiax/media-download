@@ -1,4 +1,5 @@
-import { FolderOpen, Pause, Play, RotateCcw, Square, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { FolderOpen, Pause, Play, RotateCcw, Search, Square, Trash2 } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n";
 import { api, formatBytes, formatSpeed, isTauriRuntime } from "../lib/api";
@@ -12,10 +13,28 @@ interface Props {
 }
 
 export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
+  const [filter, setFilter] = useState<"all" | "active" | "done" | "failed">("all");
+  const [query, setQuery] = useState("");
+
   const running = tasks.filter((x) => x.status === "running");
   const doneCount = tasks.filter((x) => x.status === "done").length;
-  const errCount = tasks.filter((x) => x.status === "error").length;
+  const failedTasks = tasks.filter((x) => x.status === "error");
   const totalSpeed = running.reduce((acc, x) => acc + (x.speedBps || 0), 0);
+
+  const visibleTasks = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return tasks.filter((item) => {
+      if (filter === "active" && item.status !== "running" && item.status !== "queued" && item.status !== "paused") {
+        return false;
+      }
+      if (filter === "done" && item.status !== "done") return false;
+      if (filter === "failed" && item.status !== "error") return false;
+      if (q && !item.title.toLowerCase().includes(q) && !item.platform.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [tasks, filter, query]);
 
   const handleOpenFolder = async (filePath: string) => {
     if (!isTauriRuntime() || !filePath) return;
@@ -46,53 +65,102 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
         </div>
         <div className="bg-card border border-border rounded-xl p-3.5">
           <div className="text-xs text-muted">{t.queue.failed}</div>
-          <div className="text-xl font-bold font-mono tabular-nums mt-1 text-error">{errCount}</div>
+          <div className="text-xl font-bold font-mono tabular-nums mt-1 text-error">
+            {failedTasks.length}
+          </div>
         </div>
       </div>
 
-      {/* Controls */}
-      <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
-        <button
-          onClick={async () => {
-            for (const x of tasks.filter((k) => k.status === "paused" || k.status === "error")) {
-              await api.resumeDownloadTask(x.id);
-            }
-            onRefresh();
-          }}
-          className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
-        >
-          {t.queue.resumeAll}
-        </button>
-        <button
-          onClick={async () => {
-            for (const x of running) {
-              await api.pauseDownloadTask(x.id);
-            }
-            onRefresh();
-          }}
-          className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
-        >
-          {t.queue.pauseAll}
-        </button>
-        <button
-          onClick={async () => {
-            await api.clearCompletedTasks();
-            onRefresh();
-          }}
-          className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-error text-muted hover:text-error cursor-pointer"
-        >
-          {t.queue.clearDone}
-        </button>
+      {/* Filter Pills, Search & Bulk Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg bg-card p-0.5 border border-border">
+            {(["all", "active", "done", "failed"] as const).map((k) => (
+              <button
+                key={k}
+                onClick={() => setFilter(k)}
+                className={`px-2.5 py-1.5 rounded-md cursor-pointer transition ${
+                  filter === k ? "bg-primary text-primary-fg font-medium" : "text-muted"
+                }`}
+              >
+                {k === "all"
+                  ? t.queue.filterAll
+                  : k === "active"
+                  ? t.queue.filterActive
+                  : k === "done"
+                  ? t.queue.filterDone
+                  : t.queue.filterFailed}
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t.queue.searchPlaceholder}
+              className="pl-8 pr-3 py-1.5 rounded-lg bg-card border border-border text-xs focus:outline-none focus:border-primary w-52"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {failedTasks.length > 0 && (
+            <button
+              onClick={async () => {
+                for (const x of failedTasks) {
+                  await api.resumeDownloadTask(x.id);
+                }
+                onRefresh();
+              }}
+              className="px-3 py-1.5 rounded-lg bg-error/10 border border-error/40 text-error hover:bg-error/20 cursor-pointer flex items-center gap-1"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{t.queue.retryFailed}</span>
+            </button>
+          )}
+          <button
+            onClick={async () => {
+              for (const x of tasks.filter((k) => k.status === "paused" || k.status === "error")) {
+                await api.resumeDownloadTask(x.id);
+              }
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
+          >
+            {t.queue.resumeAll}
+          </button>
+          <button
+            onClick={async () => {
+              for (const x of running) {
+                await api.pauseDownloadTask(x.id);
+              }
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
+          >
+            {t.queue.pauseAll}
+          </button>
+          <button
+            onClick={async () => {
+              await api.clearCompletedTasks();
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-error text-muted hover:text-error cursor-pointer"
+          >
+            {t.queue.clearDone}
+          </button>
+        </div>
       </div>
 
       {/* Task List */}
-      {tasks.length === 0 ? (
+      {visibleTasks.length === 0 ? (
         <div className="py-16 rounded-xl border border-dashed border-border bg-card text-center text-xs text-muted">
           {t.queue.empty}
         </div>
       ) : (
         <div className="space-y-2.5">
-          {tasks.map((task) => {
+          {visibleTasks.map((task) => {
             const statusText = t.queue.status[task.status] || task.status;
             return (
               <div key={task.id} className="bg-card border border-border rounded-xl p-3.5 space-y-2">
