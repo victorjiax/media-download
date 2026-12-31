@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Archive,
   ClipboardCheck,
   Download,
   Globe,
@@ -14,6 +15,7 @@ import { QueuePage } from "./pages/QueuePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SubscriptionsPage } from "./pages/SubscriptionsPage";
 import { TelegramPage } from "./pages/TelegramPage";
+import { VaultPage } from "./pages/VaultPage";
 import { WebStreamPage } from "./pages/WebStreamPage";
 import { XPage } from "./pages/XPage";
 import type { AppBootstrapInfo, AppSettings, DownloadTaskRecord, NavPage } from "./types";
@@ -23,10 +25,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   namingTemplate: "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}",
   proxyUrl: "",
   maxConcurrentDownloads: 3,
+  speedLimitKbps: 0,
   xRequestDelayMs: 1200,
   tgWorkers: 8,
   clipboardWatch: true,
   closeToTray: true,
+  notifyOnComplete: true,
+  onQueueComplete: "none",
   language: "zh",
   theme: "system",
   exportMetadata: false,
@@ -174,6 +179,29 @@ export function App() {
       })
       .then((u) => unsubs.push(u));
 
+    api
+      .listenEvent<{ lastTitle: string; onQueueComplete: string }>("queue:all_completed", (ev) => {
+        refreshBootstrap();
+        if (typeof Notification !== "undefined") {
+          const sendNotif = () => {
+            new Notification("MediaVault", {
+              body: `All downloads finished (${ev.lastTitle})`,
+            });
+          };
+          if (Notification.permission === "granted") {
+            sendNotif();
+          } else if (Notification.permission !== "denied") {
+            Notification.requestPermission().then((p) => {
+              if (p === "granted") sendNotif();
+            });
+          }
+        }
+        if (ev.onQueueComplete === "sleep" || ev.onQueueComplete === "shutdown") {
+          api.triggerPowerAction(ev.onQueueComplete).catch(() => {});
+        }
+      })
+      .then((u) => unsubs.push(u));
+
     return () => unsubs.forEach((u) => u());
   }, [refreshBootstrap, refreshTasks]);
 
@@ -262,6 +290,7 @@ export function App() {
                 icon: <Download className="w-4 h-4" />,
                 badge: activeTasks.length,
               },
+              { id: "vault" as NavPage, label: t.nav.vault, icon: <Archive className="w-4 h-4" /> },
               { id: "settings" as NavPage, label: t.nav.settings, icon: <Settings className="w-4 h-4" /> },
             ].map((item) => {
               const active = page === item.id;
@@ -378,6 +407,7 @@ export function App() {
           {page === "queue" && (
             <QueuePage t={t} tasks={tasks} onRefresh={refreshTasks} onNotify={showToast} />
           )}
+          {page === "vault" && <VaultPage t={t} onNotify={showToast} />}
           {page === "settings" && (
             <SettingsPage
               t={t}

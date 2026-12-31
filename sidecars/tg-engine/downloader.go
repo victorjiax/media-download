@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,34 +17,52 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+const tgChunkSize int64 = 512 * 1024 // 512 KB aligned MTProto chunk size
+
 // DownloadParams configures a single multi-worker Telegram media download.
 type DownloadParams struct {
-	TaskID     string `json:"task_id"`
-	PeerType   string `json:"peer_type"`
-	ChatID     int64  `json:"chat_id"`
-	AccessHash int64  `json:"access_hash"`
-	MessageID  int    `json:"message_id"`
-	OutputPath string `json:"output_path"`
-	Workers    int    `json:"workers"`
+	TaskID       string `json:"task_id"`
+	PeerType     string `json:"peer_type"`
+	ChatID       int64  `json:"chat_id"`
+	AccessHash   int64  `json:"access_hash"`
+	MessageID    int    `json:"message_id"`
+	OutputPath   string `json:"output_path"`
+	Workers      int    `json:"workers"`
+	RateLimitBps int64  `json:"rate_limit_bps,omitempty"` // 0 = unlimited
 }
 
-// progressWriterAt tracks parallel random-access chunk writes and periodically emits speed/progress events.
-type progressWriterAt struct {
-	file       *os.File
-	downloaded atomic.Int64
-	total      int64
+// resumeState persists completed 512KB chunk indices so paused 2GB/4GB downloads resume without re-downloading.
+type resumeState struct {
+	TotalBytes int64        `json:"total_bytes"`
+	ChunkSize  int64        `json:"chunk_size"`
+	Done       map[int]bool `json:"done"`
 }
 
-func (p *progressWriterAt) WriteAt(b []byte, off int64) (int, error) {
-	n, err := p.file.WriteAt(b, off)
-	if n > 0 {
-		p.downloaded.Add(int64(n))
+func loadResumeState(path string, totalBytes int64) *resumeState {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return &resumeState{TotalBytes: totalBytes, ChunkSize: tgChunkSize, Done: make(map[int]bool)}
 	}
-	return n, err
+	var st resumeState
+	if err := json.Unmarshal(raw, &st); err != nil || st.TotalBytes != totalBytes || st.ChunkSize != tgChunkSize {
+		return &resumeState{TotalBytes: totalBytes, ChunkSize: tgChunkSize, Done: make(map[int]bool)}
+	}
+	if st.Done == nil {
+		st.Done = make(map[int]bool)
+	}
+	return &st
 }
 
-// DownloadMedia refreshes the message's file_reference immediately before downloading,
-// streams chunks concurrently into <output_path>.part, and atomically renames on completion.
+func saveResumeState(path string, st *resumeState) {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, b, 0o644)
+}
+
+// DownloadMedia refreshes file_reference before downloading, resumes already-downloaded 512KB chunks
+// from `.part` + `.mvresume`, respects optional bandwidth rate limits, and atomically renames on completion.
 func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) error {
 	_, api, err := m.ensureReady()
 	if err != nil {
@@ -66,7 +86,7 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 		m.dlMu.Unlock()
 	}()
 
-	// Step 1: Refresh latest Message from Telegram to avoid FILE_REFERENCE_EXPIRED in long queues.
+	// Step 1: Refresh latest Message to avoid FILE_REFERENCE_EXPIRED in long queues.
 	msg, err := m.fetchSingleMessage(ctx, api, p.PeerType, p.ChatID, p.AccessHash, p.MessageID)
 	if err != nil {
 		return fmt.Errorf("refresh file reference failed: %w", err)
@@ -82,26 +102,61 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 	}
 
 	partPath := p.OutputPath + ".part"
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	resumePath := p.OutputPath + ".mvresume"
+
+	// Fallback to streaming downloader when totalBytes is unknown (0)
+	if totalBytes <= 0 {
+		f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		_, dlErr := downloader.NewDownloader().Download(api, loc).Stream(ctx, f)
+		_ = f.Close()
+		if dlErr != nil {
+			return dlErr
+		}
+		return os.Rename(partPath, p.OutputPath)
+	}
+
+	st := loadResumeState(resumePath, totalBytes)
+	// Ensure existing .part file exists if we claim resumed chunks
+	if _, statErr := os.Stat(partPath); statErr != nil {
+		st.Done = make(map[int]bool)
+	}
+
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("open part file: %w", err)
 	}
 
-	tracker := &progressWriterAt{file: f, total: totalBytes}
-	stopProgress := make(chan struct{})
+	numChunks := int((totalBytes + tgChunkSize - 1) / tgChunkSize)
+	var downloaded atomic.Int64
+	pending := make([]int, 0, numChunks)
+	for i := 0; i < numChunks; i++ {
+		if st.Done[i] {
+			chunkLen := tgChunkSize
+			if int64(i+1)*tgChunkSize > totalBytes {
+				chunkLen = totalBytes - int64(i)*tgChunkSize
+			}
+			downloaded.Add(chunkLen)
+		} else {
+			pending = append(pending, i)
+		}
+	}
 
-	// Step 2: Background progress reporter (every 350ms)
+	// Progress reporter (every 350ms)
+	stopProgress := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(350 * time.Millisecond)
 		defer ticker.Stop()
-		var lastBytes int64
+		lastBytes := downloaded.Load()
 		lastTick := time.Now()
 		for {
 			select {
 			case <-stopProgress:
 				return
 			case now := <-ticker.C:
-				cur := tracker.downloaded.Load()
+				cur := downloaded.Load()
 				dt := now.Sub(lastTick).Seconds()
 				speed := float64(0)
 				if dt > 0 {
@@ -109,12 +164,9 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 				}
 				lastBytes = cur
 				lastTick = now
-				pct := float64(0)
-				if totalBytes > 0 {
-					pct = float64(cur) / float64(totalBytes) * 100.0
-					if pct > 100 {
-						pct = 100
-					}
+				pct := float64(cur) / float64(totalBytes) * 100.0
+				if pct > 100 {
+					pct = 100
 				}
 				m.emitter.EmitEvent("progress", map[string]any{
 					"task_id":    p.TaskID,
@@ -127,20 +179,120 @@ func (m *TGManager) DownloadMedia(parentCtx context.Context, p DownloadParams) e
 		}
 	}()
 
-	// Step 3: Multi-worker parallel MTProto download (512KB chunk size)
-	d := downloader.NewDownloader().WithPartSize(512 * 1024)
-	_, dlErr := d.Download(api, loc).WithThreads(p.Workers).Parallel(ctx, tracker)
+	// Multi-worker parallel chunk fetch with true chunk-level resume & optional rate limit
+	jobs := make(chan int, len(pending))
+	for _, idx := range pending {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		stateMu  sync.Mutex
+		rateMu   sync.Mutex
+		rateNext = time.Now()
+		firstErr error
+		errOnce  sync.Once
+	)
+	workCtx, workCancel := context.WithCancel(ctx)
+	defer workCancel()
+
+	workerCount := p.Workers
+	if workerCount > len(pending) && len(pending) > 0 {
+		workerCount = len(pending)
+	}
+	if workerCount == 0 {
+		workerCount = 1
+	}
+
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				offset := int64(idx) * tgChunkSize
+				limit := int(tgChunkSize)
+
+				// Rate limit pacing if configured
+				if p.RateLimitBps > 0 {
+					waitDur := time.Duration(float64(tgChunkSize) / float64(p.RateLimitBps) * float64(time.Second))
+					rateMu.Lock()
+					now := time.Now()
+					if rateNext.After(now) {
+						sleepFor := rateNext.Sub(now)
+						rateNext = rateNext.Add(waitDur)
+						rateMu.Unlock()
+						select {
+						case <-time.After(sleepFor):
+						case <-workCtx.Done():
+							return
+						}
+					} else {
+						rateNext = now.Add(waitDur)
+						rateMu.Unlock()
+					}
+				}
+
+				res, err := api.UploadGetFile(workCtx, &tg.UploadGetFileRequest{
+					Location: loc,
+					Offset:   offset,
+					Limit:    limit,
+				})
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						workCancel()
+					})
+					return
+				}
+				fileChunk, ok := res.(*tg.UploadFile)
+				if !ok {
+					errOnce.Do(func() {
+						firstErr = errors.New("unexpected CDN redirect chunk response")
+						workCancel()
+					})
+					return
+				}
+
+				if _, err := f.WriteAt(fileChunk.Bytes, offset); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						workCancel()
+					})
+					return
+				}
+
+				downloaded.Add(int64(len(fileChunk.Bytes)))
+				stateMu.Lock()
+				st.Done[idx] = true
+				if len(st.Done)%8 == 0 {
+					saveResumeState(resumePath, st)
+				}
+				stateMu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
 	close(stopProgress)
 	_ = f.Sync()
 	_ = f.Close()
 
-	if dlErr != nil {
-		if errors.Is(dlErr, context.Canceled) {
+	if firstErr != nil || ctx.Err() != nil {
+		// Persist completed chunks bitmap so resuming starts right where it paused
+		stateMu.Lock()
+		saveResumeState(resumePath, st)
+		stateMu.Unlock()
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(firstErr, context.Canceled) {
 			return fmt.Errorf("download canceled")
 		}
-		return fmt.Errorf("MTProto download failed: %w", dlErr)
+		return fmt.Errorf("MTProto download failed: %w", firstErr)
 	}
 
+	_ = os.Remove(resumePath)
 	if err := os.Rename(partPath, p.OutputPath); err != nil {
 		return fmt.Errorf("finalize output file: %w", err)
 	}

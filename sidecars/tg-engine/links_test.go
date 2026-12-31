@@ -89,3 +89,23 @@ func TestParseTelegramLink(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeStatePersistence(t *testing.T) {
+	p := t.TempDir() + "/video.mp4.mvresume"
+	st := loadResumeState(p, 5*tgChunkSize)
+	st.Done[0] = true
+	st.Done[2] = true
+	saveResumeState(p, st)
+
+	loaded := loadResumeState(p, 5*tgChunkSize)
+	if !loaded.Done[0] || loaded.Done[1] || !loaded.Done[2] {
+		t.Fatalf("unexpected resume bitmap: %+v", loaded.Done)
+	}
+
+	// Mismatched total size resets state cleanly
+	reset := loadResumeState(p, 9*tgChunkSize)
+	if len(reset.Done) != 0 {
+		t.Fatalf("expected clean reset on size mismatch, got %+v", reset.Done)
+	}
+}
+

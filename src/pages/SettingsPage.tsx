@@ -328,7 +328,7 @@ export function SettingsPage({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
           <div>
             <label className="block text-muted mb-1">{t.settings.language}</label>
             <select
@@ -353,6 +353,20 @@ export function SettingsPage({
             </select>
           </div>
           <div>
+            <label className="block text-muted mb-1">{t.settings.onQueueComplete}</label>
+            <select
+              value={draft.onQueueComplete}
+              onChange={(e) =>
+                setDraft({ ...draft, onQueueComplete: e.target.value as "none" | "sleep" | "shutdown" })
+              }
+              className="w-full px-2.5 py-2 rounded-lg bg-bg border border-border text-xs"
+            >
+              <option value="none">{t.settings.powerNone}</option>
+              <option value="sleep">{t.settings.powerSleep}</option>
+              <option value="shutdown">{t.settings.powerShutdown}</option>
+            </select>
+          </div>
+          <div>
             <label className="block text-muted mb-1">Max Concurrent Tasks</label>
             <input
               type="number"
@@ -361,6 +375,19 @@ export function SettingsPage({
               value={draft.maxConcurrentDownloads}
               onChange={(e) =>
                 setDraft({ ...draft, maxConcurrentDownloads: Math.max(1, Number(e.target.value) || 3) })
+              }
+              className="w-full px-2.5 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-muted mb-1">{t.settings.speedLimitLabel}</label>
+            <input
+              type="number"
+              min={0}
+              step={256}
+              value={draft.speedLimitKbps}
+              onChange={(e) =>
+                setDraft({ ...draft, speedLimitKbps: Math.max(0, Number(e.target.value) || 0) })
               }
               className="w-full px-2.5 py-2 rounded-lg bg-bg border border-border font-mono text-xs"
             />
@@ -379,6 +406,15 @@ export function SettingsPage({
         </div>
 
         <div className="space-y-2 text-xs text-muted">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.notifyOnComplete}
+              onChange={(e) => setDraft({ ...draft, notifyOnComplete: e.target.checked })}
+              className="accent-primary"
+            />
+            <span>{t.settings.notifyOnComplete}</span>
+          </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"

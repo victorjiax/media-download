@@ -51,6 +51,8 @@ export function XPage({
   const [previewItem, setPreviewItem] = useState<XMediaItem | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearList, setConfirmClearList] = useState(false);
+  const [showBatch, setShowBatch] = useState(false);
+  const [batchText, setBatchText] = useState("");
   const [loading, setLoading] = useState(false);
   const lastClickedIdxRef = useRef<number | null>(null);
 
@@ -417,8 +419,69 @@ export function XPage({
                 <Plus className="w-3.5 h-3.5" />
                 <span>{t.x.subscribe}</span>
               </button>
+              <button
+                onClick={() => setShowBatch((v) => !v)}
+                className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
+                  showBatch
+                    ? "bg-primary/15 border-primary text-primary"
+                    : "bg-card border-border hover:border-primary"
+                }`}
+              >
+                {t.batchImport.btn}
+              </button>
             </div>
           </div>
+
+          {showBatch && (
+            <div className="pt-2 border-t border-border space-y-2">
+              <textarea
+                rows={3}
+                value={batchText}
+                onChange={(e) => setBatchText(e.target.value)}
+                placeholder={t.batchImport.xPlaceholder}
+                className="w-full p-2.5 rounded-lg bg-bg border border-border font-mono text-xs focus:outline-none focus:border-primary"
+              />
+              <div className="flex justify-end">
+                <button
+                  disabled={loading}
+                  onClick={async () => {
+                    const lines = batchText
+                      .split("\n")
+                      .map((l) => l.trim())
+                      .filter(Boolean);
+                    if (!lines.length) return;
+                    setLoading(true);
+                    let total = 0;
+                    try {
+                      for (const line of lines) {
+                        const res = await api.fetchXMedia({
+                          input: line,
+                          dateStart: dateStart || undefined,
+                          dateEnd: dateEnd || undefined,
+                          includeRetweets,
+                          deepSearchMode: deepSearch,
+                          maxItems: 80,
+                        });
+                        total += res.items.length;
+                      }
+                      setActiveCreator("ALL");
+                      await refreshHistoryAndCache("ALL");
+                      setShowBatch(false);
+                      setBatchText("");
+                      onNotify(`Batch fetched ${lines.length} targets (${total} items)`);
+                    } catch (e) {
+                      onNotify(String(e));
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {loading ? t.x.fetching : t.batchImport.runX}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border text-xs">
             <div className="flex flex-wrap items-center gap-2">

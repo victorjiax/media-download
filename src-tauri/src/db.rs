@@ -581,6 +581,84 @@ impl Database {
         conn.query_row("SELECT COUNT(*) FROM media_archive", [], |r| r.get(0))
             .map_err(|e| e.to_string())
     }
+
+    pub fn list_archived_media(&self, platform: Option<&str>, query: Option<&str>) -> Result<Vec<ArchiveEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT archive_key, platform, source_id, media_id, local_path, archived_at
+                 FROM media_archive
+                 ORDER BY archived_at DESC LIMIT 500",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let local_path: String = r.get(4)?;
+                let exists = std::path::Path::new(&local_path).exists();
+                Ok(ArchiveEntry {
+                    archive_key: r.get(0)?,
+                    platform: r.get(1)?,
+                    source_id: r.get(2)?,
+                    media_id: r.get(3)?,
+                    local_path,
+                    archived_at: r.get(5)?,
+                    exists,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let plat_filter = platform.unwrap_or("ALL").to_uppercase();
+        let q_filter = query.unwrap_or("").trim().to_lowercase();
+
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row.map_err(|e| e.to_string())?;
+            if plat_filter != "ALL" && !plat_filter.is_empty() && item.platform.to_uppercase() != plat_filter {
+                continue;
+            }
+            if !q_filter.is_empty()
+                && !item.source_id.to_lowercase().contains(&q_filter)
+                && !item.local_path.to_lowercase().contains(&q_filter)
+                && !item.media_id.to_lowercase().contains(&q_filter)
+            {
+                continue;
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_archived_entry(&self, archive_key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM media_archive WHERE archive_key = ?1", params![archive_key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn has_active_tasks(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM download_tasks WHERE status IN ('queued', 'running')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cnt > 0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntry {
+    pub archive_key: String,
+    pub platform: String,
+    pub source_id: String,
+    pub media_id: String,
+    pub local_path: String,
+    pub archived_at: String,
+    pub exists: bool,
 }
 
 #[cfg(test)]

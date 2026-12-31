@@ -221,6 +221,166 @@ func (m *TGManager) ListMessages(ctx context.Context, peerType string, chatID, a
 	return items, nextOffset, nil
 }
 
+// ListAllDialogs paginates through main (folder 0) and archived (folder 1) dialogs up to maxTotal
+// so private /c/<id> links resolve even for power users with hundreds of channels.
+func (m *TGManager) ListAllDialogs(ctx context.Context, maxTotal int) ([]DialogItem, error) {
+	_, api, err := m.ensureReady()
+	if err != nil {
+		return nil, err
+	}
+	if maxTotal <= 0 {
+		maxTotal = 1000
+	}
+
+	seen := make(map[string]struct{})
+	out := make([]DialogItem, 0, 128)
+
+	for _, folderID := range []int{0, 1} {
+		offsetDate := 0
+		offsetID := 0
+		var offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
+
+		for len(out) < maxTotal {
+			req := &tg.MessagesGetDialogsRequest{
+				OffsetDate: offsetDate,
+				OffsetID:   offsetID,
+				OffsetPeer: offsetPeer,
+				Limit:      100,
+			}
+			if folderID == 1 {
+				req.SetFolderID(1)
+			}
+			raw, err := api.MessagesGetDialogs(ctx, req)
+			if err != nil {
+				break
+			}
+			pageItems, lastDate, lastID, lastPeer := parseDialogsPage(raw)
+			if len(pageItems) == 0 {
+				break
+			}
+			added := 0
+			for _, item := range pageItems {
+				k := fmt.Sprintf("%s:%d", item.PeerType, item.ID)
+				if _, dup := seen[k]; !dup {
+					seen[k] = struct{}{}
+					out = append(out, item)
+					added++
+				}
+			}
+			if len(pageItems) < 100 || added == 0 || lastPeer == nil {
+				break
+			}
+			offsetDate = lastDate
+			offsetID = lastID
+			offsetPeer = lastPeer
+		}
+	}
+	return out, nil
+}
+
+func parseDialogsPage(raw tg.MessagesDialogsClass) ([]DialogItem, int, int, tg.InputPeerClass) {
+	var (
+		chats   []tg.ChatClass
+		users   []tg.UserClass
+		dialogs []tg.DialogClass
+		msgs    []tg.MessageClass
+	)
+	switch d := raw.(type) {
+	case *tg.MessagesDialogs:
+		chats, users, dialogs, msgs = d.Chats, d.Users, d.Dialogs, d.Messages
+	case *tg.MessagesDialogsSlice:
+		chats, users, dialogs, msgs = d.Chats, d.Users, d.Dialogs, d.Messages
+	default:
+		return nil, 0, 0, nil
+	}
+
+	channelMap := make(map[int64]*tg.Channel)
+	chatMap := make(map[int64]*tg.Chat)
+	userMap := make(map[int64]*tg.User)
+	msgDateMap := make(map[int]int)
+	for _, c := range chats {
+		switch v := c.(type) {
+		case *tg.Channel:
+			channelMap[v.ID] = v
+		case *tg.Chat:
+			chatMap[v.ID] = v
+		}
+	}
+	for _, u := range users {
+		if v, ok := u.(*tg.User); ok {
+			userMap[v.ID] = v
+		}
+	}
+	for _, mc := range msgs {
+		if m, ok := mc.(*tg.Message); ok {
+			msgDateMap[m.ID] = m.Date
+		}
+	}
+
+	result := make([]DialogItem, 0, len(dialogs))
+	var lastDate, lastID int
+	var lastPeer tg.InputPeerClass
+	for _, dlg := range dialogs {
+		d, ok := dlg.(*tg.Dialog)
+		if !ok {
+			continue
+		}
+		lastID = d.TopMessage
+		if dt, ok := msgDateMap[d.TopMessage]; ok {
+			lastDate = dt
+		}
+		switch p := d.Peer.(type) {
+		case *tg.PeerChannel:
+			ch, exists := channelMap[p.ChannelID]
+			if !exists {
+				continue
+			}
+			lastPeer = &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
+			result = append(result, DialogItem{
+				ID:          ch.ID,
+				AccessHash:  ch.AccessHash,
+				PeerType:    "channel",
+				Title:       ch.Title,
+				Username:    ch.Username,
+				IsPrivate:   ch.Username == "",
+				IsChannel:   ch.Broadcast,
+				IsForum:     ch.Forum,
+				NoForwards:  ch.Noforwards,
+				MemberCount: ch.ParticipantsCount,
+			})
+		case *tg.PeerChat:
+			c, exists := chatMap[p.ChatID]
+			if !exists || c.Deactivated {
+				continue
+			}
+			lastPeer = &tg.InputPeerChat{ChatID: c.ID}
+			result = append(result, DialogItem{
+				ID:          c.ID,
+				PeerType:    "chat",
+				Title:       c.Title,
+				IsPrivate:   true,
+				NoForwards:  c.Noforwards,
+				MemberCount: c.ParticipantsCount,
+			})
+		case *tg.PeerUser:
+			u, exists := userMap[p.UserID]
+			if !exists || !u.Self {
+				continue
+			}
+			lastPeer = &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}
+			result = append(result, DialogItem{
+				ID:         u.ID,
+				AccessHash: u.AccessHash,
+				PeerType:   "user",
+				Title:      "Saved Messages",
+				Username:   u.Username,
+				IsPrivate:  true,
+			})
+		}
+	}
+	return result, lastDate, lastID, lastPeer
+}
+
 // ResolveLinks resolves one or more Telegram links (including ranges and album expansion) into downloadable MediaMessages.
 func (m *TGManager) ResolveLinks(ctx context.Context, rawLinks []string, expandAlbums bool) ([]MediaMessage, error) {
 	_, api, err := m.ensureReady()
@@ -228,8 +388,8 @@ func (m *TGManager) ResolveLinks(ctx context.Context, rawLinks []string, expandA
 		return nil, err
 	}
 
-	// Build dialog lookup map for private /c/<id> links
-	dialogs, _ := m.ListDialogs(ctx, 200)
+	// Build complete dialog lookup map (including >200 chats and archived folder) for private /c/<id> links
+	dialogs, _ := m.ListAllDialogs(ctx, 1000)
 	privateHashMap := make(map[int64]int64, len(dialogs))
 	for _, d := range dialogs {
 		if d.PeerType == "channel" {

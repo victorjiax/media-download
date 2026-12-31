@@ -178,6 +178,7 @@ impl DownloadScheduler {
         if let Some(mut task) = db.get_task(task_id)? {
             if new_status == "canceled" && !task.output_path.is_empty() {
                 let _ = fs::remove_file(format!("{}.part", task.output_path));
+                let _ = fs::remove_file(format!("{}.mvresume", task.output_path));
             }
             task.status = new_status.to_string();
             task.speed_bps = 0;
@@ -270,6 +271,13 @@ impl DownloadScheduler {
                     }
 
                     let _ = app.emit("queue:updated", &task);
+
+                    if !db.has_active_tasks().unwrap_or(true) {
+                        let _ = app.emit(
+                            "queue:all_completed",
+                            json!({ "lastTitle": task.title, "onQueueComplete": settings.on_queue_complete }),
+                        );
+                    }
                 }
                 Err(err_msg) => {
                     // Preserve paused/canceled state if triggered by user
@@ -306,6 +314,7 @@ async fn run_tg_mtproto_download(
         "message_id": opts.get("messageId").and_then(|v| v.as_i64()).unwrap_or(0),
         "output_path": task.output_path,
         "workers": settings.tg_workers,
+        "rate_limit_bps": settings.speed_limit_kbps * 1024,
     });
     tg.call(app, &paths.engines_dir, "download_media", params).await?;
     Ok(task.output_path.clone())
@@ -356,7 +365,9 @@ async fn run_direct_http_download(
     let mut downloaded = if resp.status().as_u16() == 206 { existing_len } else { 0 };
     let mut stream = resp.bytes_stream();
     let mut last_emit = tokio::time::Instant::now();
+    let mut last_db_flush = tokio::time::Instant::now();
     let mut last_bytes = downloaded;
+    let limit_bps = settings.speed_limit_kbps * 1024;
 
     loop {
         tokio::select! {
@@ -368,7 +379,14 @@ async fn run_direct_http_download(
                 match chunk {
                     Some(Ok(bytes)) => {
                         file.write_all(&bytes).await.map_err(|e| e.to_string())?;
-                        downloaded += bytes.len() as u64;
+                        let chunk_len = bytes.len() as u64;
+                        downloaded += chunk_len;
+                        if limit_bps > 0 {
+                            let sleep_ms = (chunk_len * 1000) / limit_bps;
+                            if sleep_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms.min(500))).await;
+                            }
+                        }
                         let elapsed = last_emit.elapsed().as_secs_f64();
                         if elapsed >= 0.35 {
                             let speed = ((downloaded - last_bytes) as f64 / elapsed) as i64;
@@ -378,8 +396,11 @@ async fn run_direct_http_download(
                             task.downloaded_bytes = downloaded as i64;
                             task.speed_bps = speed;
                             task.progress = if total > 0 { (downloaded as f64 / total as f64) * 100.0 } else { 0.0 };
-                            let _ = db.upsert_task(task);
                             let _ = app.emit("queue:updated", &task);
+                            if last_db_flush.elapsed().as_secs() >= 3 {
+                                last_db_flush = tokio::time::Instant::now();
+                                let _ = db.upsert_task(task);
+                            }
                         }
                     }
                     Some(Err(e)) => return Err(format!("Stream read error: {}", e)),
@@ -422,7 +443,7 @@ async fn run_direct_http_download(
 }
 
 /// Runs `yt-dlp` (+ FFmpeg) for Universal Web Streaming, audio extraction, simultaneous video+audio,
-/// and livestream recording with graceful stop finalization.
+/// and livestream recording with Windows/Unix graceful stop finalization.
 async fn run_ytdlp_download(
     app: &AppHandle,
     db: &Database,
@@ -454,6 +475,9 @@ async fn run_ytdlp_download(
         .arg("--progress-template")
         .arg("MVPROG:%(progress._percent_str)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s");
 
+    if settings.speed_limit_kbps > 0 {
+        cmd.arg("--limit-rate").arg(format!("{}K", settings.speed_limit_kbps));
+    }
     if !settings.proxy_url.trim().is_empty() {
         cmd.arg("--proxy").arg(settings.proxy_url.trim());
     }
@@ -499,9 +523,10 @@ async fn run_ytdlp_download(
             }
         }
         _ => {
+            // Muxed/HLS-safe format fallback: if video_format already contains audio, fallback cleanly to video_format/best
             let selector = match (video_format.is_empty(), audio_format.is_empty()) {
-                (false, false) => format!("{}+{}", video_format, audio_format),
-                (false, true) => format!("{}+bestaudio/best", video_format),
+                (false, false) => format!("{}+{}/{}/best", video_format, audio_format, video_format),
+                (false, true) => format!("{}+bestaudio/{}/best", video_format, video_format),
                 (true, false) => format!("bestvideo+{}/best", audio_format),
                 (true, true) => "bestvideo+bestaudio/best".to_string(),
             };
@@ -516,18 +541,20 @@ async fn run_ytdlp_download(
         cmd.arg("--write-subs").arg("--sub-langs").arg("zh.*,en.*").arg("--convert-subs").arg("srt");
     }
 
-    // For livestreams, enable MPEG-TS / recoverable container remuxing on graceful stop
     if task.is_livestream {
         cmd.arg("--live-from-start").arg("--hls-use-mpegts");
     }
 
-    // Output path template (strip extension so yt-dlp appends merged ext cleanly)
     let stem_path = out_path.with_extension("%(ext)s");
     cmd.arg("-o").arg(&stem_path).arg(&task.source_url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
 
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
+    {
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP for clean CTRL_BREAK_EVENT on livestreams
+        let flags = if task.is_livestream { 0x08000000 | 0x00000200 } else { 0x08000000 };
+        cmd.creation_flags(flags);
+    }
 
     let mut child = cmd.spawn().map_err(|e| format!("Spawn yt-dlp failed: {}", e))?;
     let stdout = child.stdout.take().ok_or("yt-dlp stdout missing")?;
@@ -545,23 +572,31 @@ async fn run_ytdlp_download(
 
     let prog_re = Regex::new(r"MVPROG:\s*([0-9.]+)%?\|([^|]*)\|([^|]*)\|(.*)").unwrap();
     let mut graceful_stopped = false;
+    let mut last_emit = tokio::time::Instant::now();
+    let mut last_db_flush = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             sig = &mut *cancel_rx => {
                 let graceful = sig.unwrap_or(false);
                 if graceful && task.is_livestream {
-                    // Graceful stop for livestreams: ask child to exit cleanly and finalize MP4 container
                     graceful_stopped = true;
                     #[cfg(unix)]
                     if let Some(pid) = child.id() {
                         let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
                     }
                     #[cfg(windows)]
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(b"q\n").await;
+                    if let Some(pid) = child.id() {
+                        unsafe {
+                            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+                                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+                                pid,
+                            );
+                        }
                     }
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), child.wait()).await;
+                    if tokio::time::timeout(std::time::Duration::from_secs(8), child.wait()).await.is_err() {
+                        let _ = child.kill().await;
+                    }
                     break;
                 } else {
                     let _ = child.kill().await;
@@ -580,8 +615,14 @@ async fn run_ytdlp_download(
                             task.speed_bps = spd;
                             if dl > 0 { task.downloaded_bytes = dl; }
                             if tot > 0 { task.size_bytes = tot; }
-                            let _ = db.upsert_task(task);
-                            let _ = app.emit("queue:updated", &task);
+                            if last_emit.elapsed().as_millis() >= 300 {
+                                last_emit = tokio::time::Instant::now();
+                                let _ = app.emit("queue:updated", &task);
+                            }
+                            if last_db_flush.elapsed().as_secs() >= 3 {
+                                last_db_flush = tokio::time::Instant::now();
+                                let _ = db.upsert_task(task);
+                            }
                         }
                     }
                     Ok(None) => break,

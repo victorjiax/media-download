@@ -148,7 +148,10 @@ func handleRequest(mgr *TGManager, emitter *Emitter, req RPCRequest) {
 			Limit int `json:"limit"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		dialogs, err := mgr.ListDialogs(ctx, p.Limit)
+		if p.Limit <= 0 {
+			p.Limit = 300
+		}
+		dialogs, err := mgr.ListAllDialogs(ctx, p.Limit)
 		if err != nil {
 			emitter.SendError(req.ID, err.Error())
 			return

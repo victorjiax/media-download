@@ -78,7 +78,7 @@ pub fn run() {
                     })
                     .unwrap_or_default();
 
-                if target_url.is_empty() {
+                if !(target_url.starts_with("http://") || target_url.starts_with("https://")) {
                     let resp = tauri::http::Response::builder()
                         .status(400)
                         .body(Vec::new())
@@ -205,6 +205,9 @@ pub fn run() {
             commands::add_subscription,
             commands::delete_subscription,
             commands::sync_subscription,
+            commands::list_archived_media,
+            commands::delete_archived_entry,
+            commands::trigger_power_action,
             commands::export_sanitized_logs,
         ])
         .run(tauri::generate_context!())

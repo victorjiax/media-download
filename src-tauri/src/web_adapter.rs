@@ -115,9 +115,16 @@ pub async fn inspect_web_stream(
 
     let out = cmd.output().await.map_err(|e| format!("Launch yt-dlp failed: {}", e))?;
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stderr_lower = stderr.to_lowercase();
 
-    if stderr.to_lowercase().contains("drm") {
+    if stderr_lower.contains("drm") {
         return Err("This stream is DRM-protected. MediaVault does not decrypt or bypass DRM content.".to_string());
+    }
+    if stderr_lower.contains("sign in to confirm") || stderr_lower.contains("not a bot") {
+        return Err(
+            "YouTube requested anti-bot verification. Please check 'Attach local cookies' and import cookies.txt (or select Firefox) in Settings -> Browser Cookie Auth."
+                .to_string(),
+        );
     }
     if let Some(diag) = diagnose_cookie_stderr(&stderr) {
         return Err(diag);

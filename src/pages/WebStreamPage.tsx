@@ -22,6 +22,8 @@ export function WebStreamPage({
   const [url, setUrl] = useState("");
   const [useCookies, setUseCookies] = useState(true);
   const [showAdv, setShowAdv] = useState(false);
+  const [showBatch, setShowBatch] = useState(false);
+  const [batchUrls, setBatchUrls] = useState("");
   const [referer, setReferer] = useState("");
   const [userAgent, setUserAgent] = useState("");
 
@@ -158,7 +160,71 @@ export function WebStreamPage({
           >
             {loading ? t.web.inspecting : t.web.inspect}
           </button>
+          <button
+            onClick={() => setShowBatch((v) => !v)}
+            className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer shrink-0 ${
+              showBatch
+                ? "bg-primary/15 border-primary text-primary"
+                : "bg-secondary border-border hover:border-primary"
+            }`}
+          >
+            {t.batchImport.btn}
+          </button>
         </div>
+
+        {showBatch && (
+          <div className="pt-2 border-t border-border space-y-2">
+            <textarea
+              rows={3}
+              value={batchUrls}
+              onChange={(e) => setBatchUrls(e.target.value)}
+              placeholder={t.batchImport.webPlaceholder}
+              className="w-full p-2.5 rounded-lg bg-bg border border-border font-mono text-xs focus:outline-none focus:border-primary"
+            />
+            <div className="flex justify-end">
+              <button
+                onClick={async () => {
+                  const lines = batchUrls
+                    .split("\n")
+                    .map((l) => l.trim())
+                    .filter(Boolean);
+                  if (!lines.length) return;
+                  const reqs: EnqueueTaskRequest[] = lines.map((line, i) => ({
+                    platform: "WEB",
+                    engine: mode === "audio" ? `yt-dlp · ${audioCodec.toUpperCase()}` : "yt-dlp + FFmpeg",
+                    title: line,
+                    author: "BatchWeb",
+                    sourceUrl: line,
+                    mediaId: `${Date.now()}_${i}`,
+                    ext: mode === "audio" ? audioCodec : "mp4",
+                    isLivestream: false,
+                    payload: {
+                      mode,
+                      audioCodec,
+                      embedMetadata,
+                      downloadSubs,
+                      useCookies,
+                      referer: referer.trim() || undefined,
+                      userAgent: userAgent.trim() || undefined,
+                    },
+                  }));
+                  try {
+                    const created = await api.enqueueDownloads(reqs);
+                    setBatchUrls("");
+                    setShowBatch(false);
+                    onNotify(`+${created.length}`);
+                    onNavigateQueue();
+                  } catch (e) {
+                    onNotify(String(e));
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg text-xs font-semibold hover:opacity-90 cursor-pointer"
+              >
+                {t.batchImport.runWeb}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
           <label className="inline-flex items-center gap-1.5 cursor-pointer">

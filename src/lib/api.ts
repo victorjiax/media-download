@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppBootstrapInfo,
   AppSettings,
+  ArchiveEntry,
   DownloadTaskRecord,
   EngineStatusReport,
   EnqueueTaskRequest,
@@ -21,12 +22,15 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Routes remote X/Web thumbnail URLs through the Rust mvproxy:// custom protocol so in-app SOCKS5/HTTP proxies always apply. */
+/** Routes remote X/Web thumbnail URLs through the Rust mvproxy custom protocol so in-app proxies always apply.
+ *  Uses `http://mvproxy.localhost` on Windows WebView2 and `mvproxy://localhost` on macOS/Linux WKWebView. */
 export function proxyThumbUrl(rawUrl: string): string {
   if (!rawUrl) return "";
   if (rawUrl.startsWith("data:")) return rawUrl;
   if (!isTauriRuntime()) return rawUrl;
-  return `mvproxy://localhost/thumb?url=${encodeURIComponent(rawUrl)}`;
+  const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+  const base = isWin ? "http://mvproxy.localhost" : "mvproxy://localhost";
+  return `${base}/thumb?url=${encodeURIComponent(rawUrl)}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -126,6 +130,12 @@ export const api = {
     invoke<SubscriptionRecord>("add_subscription", { platform, sourceKey, displayName, extraJson }),
   deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
   syncSubscription: (id: string) => invoke<number>("sync_subscription", { id }),
+
+  listArchivedMedia: (platform?: string, query?: string) =>
+    invoke<ArchiveEntry[]>("list_archived_media", { platform, query }),
+  deleteArchivedEntry: (archiveKey: string, deleteFile: boolean) =>
+    invoke<void>("delete_archived_entry", { archiveKey, deleteFile }),
+  triggerPowerAction: (action: string) => invoke<void>("trigger_power_action", { action }),
 
   exportSanitizedLogs: () => invoke<string>("export_sanitized_logs"),
 

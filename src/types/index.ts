@@ -1,16 +1,19 @@
 export type Lang = "zh" | "en";
 export type ThemeMode = "system" | "light" | "dark";
-export type NavPage = "x" | "tg" | "web" | "subs" | "queue" | "settings";
+export type NavPage = "x" | "tg" | "web" | "subs" | "queue" | "vault" | "settings";
 
 export interface AppSettings {
   downloadDir: string;
   namingTemplate: string;
   proxyUrl: string;
   maxConcurrentDownloads: number;
+  speedLimitKbps: number;
   xRequestDelayMs: number;
   tgWorkers: number;
   clipboardWatch: boolean;
   closeToTray: boolean;
+  notifyOnComplete: boolean;
+  onQueueComplete: "none" | "sleep" | "shutdown";
   language: Lang;
   theme: ThemeMode;
   exportMetadata: boolean;
@@ -23,6 +26,16 @@ export interface AppSettings {
   customYtdlpPath: string;
   customGallerydlPath: string;
   customFfmpegPath: string;
+}
+
+export interface ArchiveEntry {
+  archiveKey: string;
+  platform: string;
+  sourceId: string;
+  mediaId: string;
+  localPath: string;
+  archivedAt: string;
+  exists: boolean;
 }
 
 export interface AppBootstrapInfo {

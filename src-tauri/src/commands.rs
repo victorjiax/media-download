@@ -666,6 +666,54 @@ pub async fn sync_subscription(
     Ok(queued_count)
 }
 
+// ---- Local Vault Gallery & Post-Queue Power Actions ----
+#[tauri::command]
+pub fn list_archived_media(
+    state: State<'_, AppState>,
+    platform: Option<String>,
+    query: Option<String>,
+) -> Result<Vec<crate::db::ArchiveEntry>, String> {
+    state.db.list_archived_media(platform.as_deref(), query.as_deref())
+}
+
+#[tauri::command]
+pub fn delete_archived_entry(state: State<'_, AppState>, archive_key: String, delete_file: bool) -> Result<(), String> {
+    if delete_file {
+        if let Ok(entries) = state.db.list_archived_media(None, None) {
+            if let Some(item) = entries.into_iter().find(|e| e.archive_key == archive_key) {
+                let _ = fs::remove_file(&item.local_path);
+            }
+        }
+    }
+    state.db.delete_archived_entry(&archive_key)
+}
+
+#[tauri::command]
+pub fn trigger_power_action(action: String) -> Result<(), String> {
+    match action.as_str() {
+        "sleep" => {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("rundll32.exe")
+                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                    .spawn();
+            }
+            Ok(())
+        }
+        "shutdown" => {
+            #[cfg(windows)]
+            {
+                // 60-second grace timer so user can still cancel via `shutdown /a`
+                let _ = std::process::Command::new("shutdown")
+                    .args(["/s", "/t", "60"])
+                    .spawn();
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 // ---- Sanitized Diagnostic Logs ----
 #[tauri::command]
 pub fn export_sanitized_logs(state: State<'_, AppState>) -> Result<String, String> {

@@ -10,10 +10,16 @@ pub struct AppSettings {
     pub naming_template: String,
     pub proxy_url: String,
     pub max_concurrent_downloads: u32,
+    #[serde(default)]
+    pub speed_limit_kbps: u64, // 0 = unlimited
     pub x_request_delay_ms: u64,
     pub tg_workers: u32,
     pub clipboard_watch: bool,
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    #[serde(default = "default_power_none")]
+    pub on_queue_complete: String, // "none" | "sleep" | "shutdown"
     pub language: String, // "zh" | "en"
     pub theme: String,    // "system" | "light" | "dark"
     pub export_metadata: bool,
@@ -28,6 +34,14 @@ pub struct AppSettings {
     pub custom_ffmpeg_path: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_power_none() -> String {
+    "none".to_string()
+}
+
 impl AppSettings {
     pub fn default_for_dir(data_dir: &Path) -> Self {
         let default_dl = dirs::download_dir()
@@ -38,10 +52,13 @@ impl AppSettings {
             naming_template: "{platform}/{author}/{YYYY-MM}/{date}_{id}_{index}.{ext}".to_string(),
             proxy_url: String::new(),
             max_concurrent_downloads: 3,
+            speed_limit_kbps: 0,
             x_request_delay_ms: 1200,
             tg_workers: 8,
             clipboard_watch: true,
             close_to_tray: true,
+            notify_on_complete: true,
+            on_queue_complete: "none".to_string(),
             language: "zh".to_string(),
             theme: "system".to_string(),
             export_metadata: false,
