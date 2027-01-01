@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   List,
+  Music,
   RefreshCw,
   Search,
   Trash2,
@@ -29,6 +30,7 @@ export function VaultPage({ t, onNotify }: Props) {
   const [platform, setPlatform] = useState<"ALL" | "X" | "TG" | "WEB">("ALL");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [pruning, setPruning] = useState(false);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
@@ -41,11 +43,11 @@ export function VaultPage({ t, onNotify }: Props) {
     localStorage.setItem("mv_vault_view_mode", m);
   };
 
-  const load = async () => {
+  const load = async (targetPlatform = platform, targetQuery = query) => {
     if (!isTauriRuntime()) return;
     setLoading(true);
     try {
-      const list = await api.listArchivedMedia(platform, query);
+      const list = await api.listArchivedMedia(targetPlatform, targetQuery);
       setEntries(list);
       setPreviewIdx(null);
     } catch (e) {
@@ -56,8 +58,11 @@ export function VaultPage({ t, onNotify }: Props) {
   };
 
   useEffect(() => {
-    load();
-  }, [platform]);
+    const timer = setTimeout(() => {
+      load(platform, query);
+    }, 260);
+    return () => clearTimeout(timer);
+  }, [platform, query]);
 
   // Keyboard navigation in Vault Lightbox (Esc, ArrowLeft, ArrowRight)
   useEffect(() => {
@@ -78,7 +83,23 @@ export function VaultPage({ t, onNotify }: Props) {
   const getFileName = (p: string) => p.split(/[\\/]/).pop() || p;
   const isImageExt = (p: string) => /\.(jpg|jpeg|png|webp|gif)$/i.test(p);
   const isVideoExt = (p: string) => /\.(mp4|webm|mov|m4v)$/i.test(p);
+  const isAudioExt = (p: string) => /\.(mp3|m4a|flac|wav|ogg|aac)$/i.test(p);
   const previewItem = previewIdx !== null ? entries[previewIdx] : null;
+  const missingCount = entries.filter((e) => !e.exists).length;
+
+  const handlePruneMissing = async () => {
+    if (!isTauriRuntime()) return;
+    setPruning(true);
+    try {
+      const removed = await api.pruneMissingArchivedMedia();
+      await load();
+      onNotify(`${t.vault.pruneMissing}: ${removed}`);
+    } catch (e) {
+      onNotify(String(e));
+    } finally {
+      setPruning(false);
+    }
+  };
 
   return (
     <div className="p-4 md:p-5 space-y-4">
@@ -139,7 +160,19 @@ export function VaultPage({ t, onNotify }: Props) {
           </div>
 
           <button
-            onClick={load}
+            onClick={handlePruneMissing}
+            disabled={pruning}
+            className="px-2.5 py-1.5 rounded-lg bg-card border border-border hover:border-error text-muted hover:text-error disabled:opacity-50 cursor-pointer flex items-center gap-1"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>
+              {t.vault.pruneMissing}
+              {missingCount > 0 ? ` (${missingCount})` : ""}
+            </span>
+          </button>
+
+          <button
+            onClick={() => load()}
             disabled={loading}
             className="p-1.5 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
           >
@@ -156,7 +189,9 @@ export function VaultPage({ t, onNotify }: Props) {
         <div className="space-y-2">
           {entries.map((item, idx) => {
             const canPreviewImg = item.exists && isImageExt(item.localPath) && !brokenThumbs.has(item.archiveKey);
-            const canPreview = item.exists && (isImageExt(item.localPath) || isVideoExt(item.localPath));
+            const canPreview =
+              item.exists &&
+              (isImageExt(item.localPath) || isVideoExt(item.localPath) || isAudioExt(item.localPath));
             return (
               <div
                 key={item.archiveKey}
@@ -179,6 +214,8 @@ export function VaultPage({ t, onNotify }: Props) {
                       />
                     ) : isImageExt(item.localPath) ? (
                       <ImageIcon className="w-4 h-4 text-muted" />
+                    ) : isAudioExt(item.localPath) ? (
+                      <Music className="w-4 h-4 text-primary" />
                     ) : (
                       <Film className="w-4 h-4 text-muted" />
                     )}
@@ -248,7 +285,9 @@ export function VaultPage({ t, onNotify }: Props) {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
           {entries.map((item, idx) => {
             const canPreviewImg = item.exists && isImageExt(item.localPath) && !brokenThumbs.has(item.archiveKey);
-            const canPreview = item.exists && (isImageExt(item.localPath) || isVideoExt(item.localPath));
+            const canPreview =
+              item.exists &&
+              (isImageExt(item.localPath) || isVideoExt(item.localPath) || isAudioExt(item.localPath));
             return (
               <div
                 key={item.archiveKey}
@@ -278,6 +317,11 @@ export function VaultPage({ t, onNotify }: Props) {
                     />
                   ) : isImageExt(item.localPath) ? (
                     <ImageIcon className="w-8 h-8 text-muted" />
+                  ) : isAudioExt(item.localPath) ? (
+                    <div className="flex flex-col items-center gap-1 text-primary">
+                      <Music className="w-8 h-8" />
+                      {canPreview && <span className="text-[10px]">Audio</span>}
+                    </div>
                   ) : (
                     <div className="flex flex-col items-center gap-1 text-muted">
                       <Film className="w-8 h-8" />
@@ -339,7 +383,7 @@ export function VaultPage({ t, onNotify }: Props) {
         </div>
       )}
 
-      {/* Vault Local Media Lightbox (Images + Range-streamed Video) */}
+      {/* Vault Local Media Lightbox (Images + Range-streamed Video + Audio) */}
       {previewItem && previewIdx !== null && (
         <div
           onClick={() => setPreviewIdx(null)}
@@ -388,6 +432,22 @@ export function VaultPage({ t, onNotify }: Props) {
                   autoPlay
                   className="max-h-[66vh] max-w-full"
                 />
+              ) : isAudioExt(previewItem.localPath) ? (
+                <div className="flex flex-col items-center gap-4 p-8 w-full max-w-md">
+                  <div className="w-16 h-16 rounded-2xl bg-primary/15 border border-primary/40 flex items-center justify-center text-primary">
+                    <Music className="w-8 h-8" />
+                  </div>
+                  <div className="text-xs text-white/90 font-medium text-center break-all">
+                    {getFileName(previewItem.localPath)}
+                  </div>
+                  <audio
+                    key={previewItem.archiveKey}
+                    src={localMediaUrl(previewItem.localPath)}
+                    controls
+                    autoPlay
+                    className="w-full"
+                  />
+                </div>
               ) : (
                 <Film className="w-12 h-12 text-muted" />
               )}

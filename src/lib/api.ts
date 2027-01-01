@@ -38,6 +38,13 @@ export function proxyThumbUrl(rawUrl: string): string {
   return `${mvProxyBase()}/thumb?url=${encodeURIComponent(rawUrl)}`;
 }
 
+/** Routes remote X/Web video/GIF preview URLs through Rust mvproxy Range forwarding so proxy & Referer apply. */
+export function proxyMediaUrl(rawUrl: string): string {
+  if (!rawUrl) return "";
+  if (!isTauriRuntime()) return rawUrl;
+  return `${mvProxyBase()}/media?media=${encodeURIComponent(rawUrl)}`;
+}
+
 /** Serves a verified SQLite-archived local media file for Vault thumbnails & Lightbox playback. */
 export function localMediaUrl(localPath: string): string {
   if (!localPath || !isTauriRuntime()) return "";
@@ -108,6 +115,7 @@ export const api = {
     dateStart?: string;
     dateEnd?: string;
     includeRetweets: boolean;
+    includeQuotes?: boolean;
     deepSearchMode: boolean;
     maxItems: number;
   }) => invoke<XFetchResult>("fetch_x_media", { req }),
@@ -134,7 +142,7 @@ export const api = {
     invoke<{ need_password: boolean; user?: TgUserInfo }>("tg_verify_code", { code }),
   tgVerifyPassword: (password: string) => invoke<TgUserInfo>("tg_verify_password", { password }),
   tgLogout: () => invoke<unknown>("tg_logout"),
-  tgListDialogs: (limit = 100) => invoke<TgDialogItem[]>("tg_list_dialogs", { limit }),
+  tgListDialogs: (limit = 300) => invoke<TgDialogItem[]>("tg_list_dialogs", { limit }),
   tgListMessages: (req: {
     peerType: string;
     chatId: number;
@@ -169,6 +177,7 @@ export const api = {
     invoke<ArchiveEntry[]>("list_archived_media", { platform, query }),
   deleteArchivedEntry: (archiveKey: string, deleteFile: boolean) =>
     invoke<void>("delete_archived_entry", { archiveKey, deleteFile }),
+  pruneMissingArchivedMedia: () => invoke<number>("prune_missing_archived_media"),
   triggerPowerAction: (action: string) => invoke<void>("trigger_power_action", { action }),
   checkAppUpdate: () => invoke<UpdateCheckResult>("check_app_update"),
   downloadAndApplyUpdate: (info: UpdateCheckResult) =>

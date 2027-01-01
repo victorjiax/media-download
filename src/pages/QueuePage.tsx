@@ -160,8 +160,12 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
           </button>
           <button
             onClick={async () => {
-              await api.clearCompletedTasks();
-              onRefresh();
+              try {
+                await api.clearCompletedTasks();
+                onRefresh();
+              } catch (e) {
+                onNotify(String(e));
+              }
             }}
             className="px-3 py-1.5 rounded-lg bg-card border border-border hover:border-error text-muted hover:text-error cursor-pointer"
           >
@@ -213,7 +217,12 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
 
                     {task.status === "running" && task.isLivestream && (
                       <button
-                        onClick={() => api.stopLivestreamTask(task.id).then(onRefresh)}
+                        onClick={() =>
+                          api
+                            .stopLivestreamTask(task.id)
+                            .then(onRefresh)
+                            .catch((e) => onNotify(String(e)))
+                        }
                         className="px-2 py-1 rounded bg-warning/15 text-warning border border-warning/40 hover:bg-warning/25 cursor-pointer flex items-center gap-1 font-sans"
                       >
                         <Square className="w-3 h-3" />
@@ -223,7 +232,12 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
 
                     {task.status === "running" && !task.isLivestream && (
                       <button
-                        onClick={() => api.pauseDownloadTask(task.id).then(onRefresh)}
+                        onClick={() =>
+                          api
+                            .pauseDownloadTask(task.id)
+                            .then(onRefresh)
+                            .catch((e) => onNotify(String(e)))
+                        }
                         className="p-1.5 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
                         title={t.queue.pause}
                       >
@@ -233,7 +247,12 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
 
                     {(task.status === "paused" || task.status === "error" || task.status === "canceled") && (
                       <button
-                        onClick={() => api.resumeDownloadTask(task.id).then(onRefresh)}
+                        onClick={() =>
+                          api
+                            .resumeDownloadTask(task.id)
+                            .then(onRefresh)
+                            .catch((e) => onNotify(String(e)))
+                        }
                         className="p-1.5 rounded bg-secondary border border-border hover:border-primary cursor-pointer"
                         title={task.status === "error" ? t.queue.retry : t.queue.resume}
                       >
@@ -256,7 +275,12 @@ export function QueuePage({ t, tasks, onRefresh, onNotify }: Props) {
                     )}
 
                     <button
-                      onClick={() => api.deleteDownloadTask(task.id).then(onRefresh)}
+                      onClick={() =>
+                        api
+                          .deleteDownloadTask(task.id)
+                          .then(onRefresh)
+                          .catch((e) => onNotify(String(e)))
+                      }
                       className="p-1.5 rounded bg-secondary border border-border hover:border-error text-muted hover:text-error cursor-pointer"
                       title={t.queue.delete}
                     >

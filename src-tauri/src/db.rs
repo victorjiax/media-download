@@ -601,16 +601,24 @@ impl Database {
 
     pub fn list_archived_media(&self, platform: Option<&str>, query: Option<&str>) -> Result<Vec<ArchiveEntry>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let plat_filter = platform.unwrap_or("ALL").trim().to_uppercase();
+        let use_plat = !plat_filter.is_empty() && plat_filter != "ALL";
+        let q_trimmed = query.unwrap_or("").trim().to_lowercase();
+        let q_like = format!("%{}%", q_trimmed);
+
         let mut stmt = conn
             .prepare(
                 "SELECT archive_key, platform, source_id, media_id, local_path, archived_at
                  FROM media_archive
+                 WHERE (?1 = '' OR UPPER(platform) = ?1)
+                   AND (?2 = '' OR LOWER(source_id) LIKE ?3 OR LOWER(local_path) LIKE ?3 OR LOWER(media_id) LIKE ?3)
                  ORDER BY archived_at DESC LIMIT 500",
             )
             .map_err(|e| e.to_string())?;
 
+        let plat_arg = if use_plat { plat_filter } else { String::new() };
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![plat_arg, q_trimmed, q_like], |r| {
                 let local_path: String = r.get(4)?;
                 let exists = std::path::Path::new(&local_path).exists();
                 Ok(ArchiveEntry {
@@ -625,25 +633,46 @@ impl Database {
             })
             .map_err(|e| e.to_string())?;
 
-        let plat_filter = platform.unwrap_or("ALL").to_uppercase();
-        let q_filter = query.unwrap_or("").trim().to_lowercase();
-
         let mut out = Vec::new();
         for row in rows {
-            let item = row.map_err(|e| e.to_string())?;
-            if plat_filter != "ALL" && !plat_filter.is_empty() && item.platform.to_uppercase() != plat_filter {
-                continue;
-            }
-            if !q_filter.is_empty()
-                && !item.source_id.to_lowercase().contains(&q_filter)
-                && !item.local_path.to_lowercase().contains(&q_filter)
-                && !item.media_id.to_lowercase().contains(&q_filter)
-            {
-                continue;
-            }
-            out.push(item);
+            out.push(row.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+
+    /// Removes all `media_archive` records whose local file no longer exists on disk.
+    pub fn prune_missing_archived_media(&self) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let missing_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT archive_key, local_path FROM media_archive")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut keys = Vec::new();
+            for row in rows {
+                let (k, p) = row.map_err(|e| e.to_string())?;
+                if !std::path::Path::new(&p).exists() {
+                    keys.push(k);
+                }
+            }
+            keys
+        };
+        if missing_keys.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut del = tx
+                .prepare("DELETE FROM media_archive WHERE archive_key = ?1")
+                .map_err(|e| e.to_string())?;
+            for key in &missing_keys {
+                del.execute(params![key]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(missing_keys.len())
     }
 
     pub fn delete_archived_entry(&self, archive_key: &str) -> Result<(), String> {
@@ -757,9 +786,22 @@ mod tests {
 
         // Archive deduplication check
         assert!(!db.is_archived("X:100_1").unwrap());
-        db.mark_archived("X:100_1", "X", "NASA", "100_1", "/tmp/1.jpg").unwrap();
+        db.mark_archived("X:100_1", "X", "NASA", "100_1", "/tmp/nonexistent_mv_1.jpg").unwrap();
+        db.mark_archived("TG:200_1", "TG", "TechChan", "200_1", &tmp.to_string_lossy()).unwrap();
         assert!(db.is_archived("X:100_1").unwrap());
+        assert_eq!(db.archive_count().unwrap(), 2);
+
+        // SQL-level platform & keyword filtering
+        assert_eq!(db.list_archived_media(Some("TG"), None).unwrap().len(), 1);
+        assert_eq!(db.list_archived_media(Some("ALL"), Some("nasa")).unwrap().len(), 1);
+        assert_eq!(db.list_archived_media(Some("WEB"), Some("nasa")).unwrap().len(), 0);
+
+        // Prune missing files removes nonexistent X entry but preserves existing file
+        let pruned = db.prune_missing_archived_media().unwrap();
+        assert_eq!(pruned, 1);
         assert_eq!(db.archive_count().unwrap(), 1);
+        assert!(!db.is_archived("X:100_1").unwrap());
+        assert!(db.is_archived("TG:200_1").unwrap());
 
         let _ = std::fs::remove_file(PathBuf::from(tmp));
     }

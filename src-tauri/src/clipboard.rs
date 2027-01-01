@@ -2,7 +2,7 @@ use arboard::Clipboard;
 use regex::Regex;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
@@ -13,7 +13,17 @@ pub struct DetectedUrlEvent {
     pub platform: String, // "X" | "TG" | "WEB"
 }
 
-/// Classifies a clipboard string into a supported MediaVault platform URL, if any.
+fn web_url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(youtube\.com/(watch|playlist|shorts|live)|youtu\.be/|bilibili\.com/video|b23\.tv/|tiktok\.com/|douyin\.com/|v\.douyin\.com/|instagram\.com/(p|reel)/|twitch\.tv/|vimeo\.com/|reddit\.com/|xiaohongshu\.com/|xhslink\.com/|weibo\.com/|threads\.net/|\.m3u8(\?|$)|\.mpd(\?|$))",
+        )
+        .expect("valid clipboard regex")
+    })
+}
+
+/// Classifies a clipboard string into a supported MediaDownload platform URL, if any.
 pub fn classify_supported_url(text: &str) -> Option<DetectedUrlEvent> {
     let trimmed = text.trim();
     if trimmed.len() > 2048 || trimmed.contains('\n') || trimmed.contains(' ') {
@@ -24,23 +34,29 @@ pub fn classify_supported_url(text: &str) -> Option<DetectedUrlEvent> {
     }
 
     let lower = trimmed.to_lowercase();
-    if lower.contains("://x.com/") || lower.contains("://twitter.com/") || lower.contains("://mobile.twitter.com/") {
+    if lower.contains("://x.com/")
+        || lower.contains("://www.x.com/")
+        || lower.contains("://mobile.x.com/")
+        || lower.contains("://twitter.com/")
+        || lower.contains("://www.twitter.com/")
+        || lower.contains("://mobile.twitter.com/")
+        || lower.contains("://fxtwitter.com/")
+        || lower.contains("://vxtwitter.com/")
+        || lower.contains("://fixupx.com/")
+    {
         return Some(DetectedUrlEvent {
             url: trimmed.to_string(),
             platform: "X".to_string(),
         });
     }
-    if lower.contains("://t.me/") || lower.contains("://telegram.me/") {
+    if lower.contains("://t.me/") || lower.contains("://telegram.me/") || lower.contains("://telegram.dog/") {
         return Some(DetectedUrlEvent {
             url: trimmed.to_string(),
             platform: "TG".to_string(),
         });
     }
 
-    let web_re = Regex::new(
-        r"(?i)(youtube\.com/watch|youtu\.be/|youtube\.com/playlist|bilibili\.com/video|b23\.tv/|tiktok\.com/|instagram\.com/(p|reel)/|twitch\.tv/|vimeo\.com/|reddit\.com/|xiaohongshu\.com/|\.m3u8(\?|$)|\.mpd(\?|$))"
-    ).ok()?;
-    if web_re.is_match(trimmed) {
+    if web_url_regex().is_match(trimmed) {
         return Some(DetectedUrlEvent {
             url: trimmed.to_string(),
             platform: "WEB".to_string(),
@@ -89,9 +105,12 @@ mod tests {
     #[test]
     fn test_classify_urls() {
         assert_eq!(classify_supported_url("https://x.com/NASA/status/123").unwrap().platform, "X");
+        assert_eq!(classify_supported_url("https://fxtwitter.com/shuguoai/status/456").unwrap().platform, "X");
+        assert_eq!(classify_supported_url("https://mobile.x.com/shuguoai").unwrap().platform, "X");
         assert_eq!(classify_supported_url("https://t.me/c/1984220194/512").unwrap().platform, "TG");
         assert_eq!(classify_supported_url("https://cdn.example.com/live/index.m3u8?token=1").unwrap().platform, "WEB");
-        assert_eq!(classify_supported_url("https://www.youtube.com/watch?v=abc").unwrap().platform, "WEB");
+        assert_eq!(classify_supported_url("https://www.youtube.com/shorts/abc123").unwrap().platform, "WEB");
+        assert_eq!(classify_supported_url("https://v.douyin.com/iAbCdEf/").unwrap().platform, "WEB");
         assert!(classify_supported_url("just some plain text").is_none());
     }
 }

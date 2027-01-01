@@ -18,6 +18,8 @@ pub struct XFetchRequest {
     pub date_start: Option<String>, // YYYY-MM-DD
     pub date_end: Option<String>,   // YYYY-MM-DD
     pub include_retweets: bool,
+    #[serde(default)]
+    pub include_quotes: bool, // Include media from quoted tweets (Quote Tweets)
     pub deep_search_mode: bool, // Uses SearchTimeline (from:user since:.. until:..) to bypass old timeline cursor cap
     pub max_items: usize,
 }
@@ -40,6 +42,9 @@ pub fn normalize_x_handle(raw: &str) -> String {
         .trim_start_matches("http://")
         .trim_start_matches("www.")
         .trim_start_matches("mobile.")
+        .trim_start_matches("fxtwitter.com/")
+        .trim_start_matches("vxtwitter.com/")
+        .trim_start_matches("fixupx.com/")
         .trim_start_matches("x.com/")
         .trim_start_matches("twitter.com/")
         .trim_start_matches('@');
@@ -54,12 +59,22 @@ pub fn normalize_x_handle(raw: &str) -> String {
 pub fn extract_single_tweet_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     let lower = s.to_lowercase();
-    if (lower.contains("x.com/") || lower.contains("twitter.com/")) && lower.contains("/status/") {
+    if (lower.contains("x.com/")
+        || lower.contains("twitter.com/")
+        || lower.contains("fxtwitter.com/")
+        || lower.contains("vxtwitter.com/")
+        || lower.contains("fixupx.com/"))
+        && lower.contains("/status/")
+    {
         let clean = s.split(['?', '#']).next().unwrap_or(s);
-        if clean.starts_with("http://") || clean.starts_with("https://") {
-            return Some(clean.to_string());
+        let normalized = clean
+            .replace("fxtwitter.com/", "x.com/")
+            .replace("vxtwitter.com/", "x.com/")
+            .replace("fixupx.com/", "x.com/");
+        if normalized.starts_with("http://") || normalized.starts_with("https://") {
+            return Some(normalized);
         }
-        return Some(format!("https://{}", clean));
+        return Some(format!("https://{}", normalized));
     }
     None
 }
@@ -157,7 +172,8 @@ fn to_small_x_image_thumb(media_url: &str) -> String {
 }
 
 /// Parses `gallery-dl --dump-json` output (with `extractor.twitter.previews=true`) into
-/// unified `XFetchResult`, binding video preview frames onto video/gif items and extracting avatars cleanly.
+/// unified `XFetchResult`, binding video preview frames onto video/gif items (handling both
+/// real gallery-dl `num + 1` previews and same-`num` previews) and extracting avatars cleanly.
 pub fn parse_gallery_dl_x_json(
     parsed_val: &Value,
     initial_handle: &str,
@@ -168,8 +184,8 @@ pub fn parse_gallery_dl_x_json(
     let mut display_name = handle.clone();
     let mut avatar_url = String::new();
     let mut items: Vec<XMediaItem> = Vec::new();
-    let mut video_previews_exact: HashMap<(String, i64), String> = HashMap::new(); // (tweet_id, num) -> preview URL
-    let mut video_previews_any: HashMap<String, String> = HashMap::new(); // tweet_id -> fallback preview URL
+    let mut video_previews_exact: HashMap<(String, i64), String> = HashMap::new();
+    let mut video_previews_any: HashMap<String, String> = HashMap::new();
 
     let Some(arr) = parsed_val.as_array() else {
         return (handle, display_name, avatar_url, items);
@@ -202,6 +218,10 @@ pub fn parse_gallery_dl_x_json(
             continue;
         }
         let media_url = tuple[1].as_str().unwrap_or("").to_string();
+        if media_url.is_empty() || media_url.starts_with("text:") {
+            // Skip synthetic article HTML text blobs (`text:...`) emitted by newer gallery-dl
+            continue;
+        }
         let meta = &tuple[2];
 
         // Prefer `user` (the timeline owner) over `author` (which may be a retweeted user)
@@ -227,16 +247,49 @@ pub fn parse_gallery_dl_x_json(
         let num = meta.get("num").and_then(|v| v.as_i64()).unwrap_or(1);
 
         let raw_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        // Video preview poster emitted when `extractor.twitter.previews=true`: attach to matching (tweet_id, num)!
+        // Video preview poster emitted when `extractor.twitter.previews=true`:
+        // In real gallery-dl, each video is `num=k` and its preview poster is immediately after at `num=k+1`
+        // (while some fixtures emit matching `num=k`). Handle both cleanly!
         if raw_type == "preview" {
             if !tweet_id.is_empty() && !media_url.is_empty() {
                 let thumb = to_small_x_image_thumb(&media_url);
-                video_previews_exact.entry((tweet_id.clone(), num)).or_insert_with(|| thumb.clone());
-                video_previews_any.entry(tweet_id.clone()).or_insert_with(|| thumb.clone());
-                let expected_id = format!("{}_{}", tweet_id, num);
+                video_previews_exact
+                    .entry((tweet_id.clone(), num))
+                    .or_insert_with(|| thumb.clone());
+                if num > 1 {
+                    video_previews_exact
+                        .entry((tweet_id.clone(), num - 1))
+                        .or_insert_with(|| thumb.clone());
+                }
+                video_previews_any
+                    .entry(tweet_id.clone())
+                    .or_insert_with(|| thumb.clone());
+
+                let exact_same = format!("{}_{}", tweet_id, num);
+                let exact_prev = format!("{}_{}", tweet_id, num - 1);
+                let mut attached = false;
+                // First try exact same-num or immediately-preceding (num - 1) video/gif item
                 for existing in items.iter_mut().rev() {
-                    if existing.id == expected_id && existing.thumb_url.is_empty() {
+                    if existing.tweet_id == tweet_id
+                        && existing.media_type != "image"
+                        && existing.thumb_url.is_empty()
+                        && (existing.id == exact_same || existing.id == exact_prev)
+                    {
                         existing.thumb_url = thumb.clone();
+                        attached = true;
+                        break;
+                    }
+                }
+                // Fallback: attach to the most recent un-thumbed video/gif of the same tweet
+                if !attached {
+                    for existing in items.iter_mut().rev() {
+                        if existing.tweet_id == tweet_id
+                            && existing.media_type != "image"
+                            && existing.thumb_url.is_empty()
+                        {
+                            existing.thumb_url = thumb.clone();
+                            break;
+                        }
                     }
                 }
             }
@@ -246,7 +299,7 @@ pub fn parse_gallery_dl_x_json(
         let ext = meta
             .get("extension")
             .and_then(|v| v.as_str())
-            .unwrap_or("jpg")
+            .unwrap_or("")
             .to_lowercase();
         let date_raw = meta.get("date").and_then(|v| v.as_str()).unwrap_or("");
         let date = date_raw.chars().take(10).collect::<String>();
@@ -262,9 +315,15 @@ pub fn parse_gallery_dl_x_json(
             }
         }
 
+        let lower_url = media_url.to_lowercase();
         let media_type = if raw_type == "animated_gif" {
             "gif"
-        } else if raw_type == "video" || matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v" | "m3u8") || media_url.contains(".m3u8") {
+        } else if raw_type == "video"
+            || lower_url.starts_with("ytdl:")
+            || lower_url.contains("video.twimg.com")
+            || lower_url.contains(".m3u8")
+            || matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v" | "m3u8" | "ts")
+        {
             "video"
         } else {
             "image"
@@ -307,10 +366,16 @@ pub fn parse_gallery_dl_x_json(
                 .unwrap_or_default()
         };
 
+        let safe_tid = if tweet_id.is_empty() {
+            format!("u{}", items.len() + 1)
+        } else {
+            tweet_id.clone()
+        };
+
         items.push(XMediaItem {
-            id: format!("{}_{}", tweet_id, num),
+            id: format!("{}_{}", safe_tid, num),
             creator_handle: handle.clone(),
-            tweet_id,
+            tweet_id: safe_tid,
             media_type: media_type.to_string(),
             date,
             title,
@@ -324,7 +389,7 @@ pub fn parse_gallery_dl_x_json(
         });
     }
 
-    // Final pass: ensure any video/gif whose preview appeared later gets its exact (tweet_id, num) or tweet_id thumb_url
+    // Final pass: ensure any video/gif whose preview appeared later gets its exact or fallback thumb_url
     for item in &mut items {
         if item.creator_handle == "unknown" && !handle.is_empty() && handle != "unknown" {
             item.creator_handle = handle.clone();
@@ -348,45 +413,30 @@ pub fn parse_gallery_dl_x_json(
     (handle, display_name, avatar_url, items)
 }
 
-/// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
-/// via `gallery-dl --dump-json` for preview & selective download. Supports mid-flight cancellation.
-pub async fn fetch_x_creator_media(
+struct GdlRunOutcome {
+    handle: String,
+    display_name: String,
+    avatar_url: String,
+    items: Vec<XMediaItem>,
+    stderr: String,
+    success: bool,
+}
+
+async fn run_gallery_dl_x_query(
+    gdl: &Path,
+    target_url: &str,
+    initial_handle: &str,
     req: &XFetchRequest,
     settings: &AppSettings,
-    engines_dir: &Path,
     runtime_cookie_path: &Path,
-    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<XFetchResult, String> {
-    let single_tweet_url = extract_single_tweet_url(&req.input);
-    let initial_handle = normalize_x_handle(&req.input);
-    if initial_handle.is_empty() {
-        return Err("Please enter a valid X username, profile URL, or tweet URL".to_string());
+    is_single_tweet: bool,
+    cancel_watch: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<GdlRunOutcome, String> {
+    if *cancel_watch.borrow() {
+        return Err("Fetch canceled by user".to_string());
     }
 
-    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
-        .ok_or_else(|| "gallery-dl is not installed yet. Open Settings -> Engine Manager to install it with one click.".to_string())?;
-
-    // Build target URL: single tweet if `/status/`, SearchTimeline for deep ranges, or profile `/media`
-    let target_url = if let Some(ref tweet_url) = single_tweet_url {
-        tweet_url.clone()
-    } else if req.deep_search_mode {
-        let mut q = format!("from:{} filter:media", initial_handle);
-        if let Some(s) = &req.date_start {
-            if !s.is_empty() {
-                q.push_str(&format!(" since:{}", s));
-            }
-        }
-        if let Some(e) = &req.date_end {
-            if !e.is_empty() {
-                q.push_str(&format!(" until:{}", e));
-            }
-        }
-        format!("https://x.com/search?q={}&f=live", urlencoding_simple(&q))
-    } else {
-        format!("https://x.com/{}/media", initial_handle)
-    };
-
-    let mut cmd = Command::new(&gdl);
+    let mut cmd = Command::new(gdl);
     cmd.arg("--dump-json");
     let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
     if !eff_proxy.is_empty() {
@@ -394,25 +444,38 @@ pub async fn fetch_x_creator_media(
     }
     apply_cookie_args(&mut cmd, settings, runtime_cookie_path);
 
-    // CRITICAL: Enable video/GIF poster previews so video thumbnails are always emitted!
+    // Enable video files, video/GIF poster previews, pinned tweets, video cards (ytdl fallback),
+    // and article covers/media (without raw text: HTML dumps).
+    cmd.arg("-o").arg("extractor.twitter.videos=true");
     cmd.arg("-o").arg("extractor.twitter.previews=true");
+    cmd.arg("-o").arg("extractor.twitter.pinned=true");
+    cmd.arg("-o").arg("extractor.twitter.cards=ytdl");
+    cmd.arg("-o").arg("extractor.twitter.articles=cover,media");
 
     // Rate-limit polite delay
     let sleep_sec = (settings.x_request_delay_ms as f64 / 1000.0).max(0.3);
-    cmd.arg("-o").arg(format!("extractor.twitter.sleep-request={:.2}", sleep_sec));
+    cmd.arg("-o")
+        .arg(format!("extractor.twitter.sleep-request={:.2}", sleep_sec));
 
-    if single_tweet_url.is_none() {
+    if !is_single_tweet {
         if req.include_retweets {
             cmd.arg("-o").arg("extractor.twitter.retweets=true");
         }
+        if req.include_quotes {
+            cmd.arg("-o").arg("extractor.twitter.quoted=true");
+        }
         // Account for extra preview entries when previews=true by scaling --range safely
-        let limit = if req.max_items == 0 { 160 } else { req.max_items.min(1500) };
-        cmd.arg("--range").arg(format!("1-{}", (limit * 2).min(2400)));
+        let limit = if req.max_items == 0 {
+            180
+        } else {
+            req.max_items.min(1500)
+        };
+        cmd.arg("--range").arg(format!("1-{}", (limit * 2).min(3000)));
         // Note: Do NOT pass `--filter "date >= ... or abort()"` here because old pinned tweets
         // appear first in X timelines and trigger premature abort()! Date filtering is applied safely below.
     }
 
-    cmd.arg(&target_url)
+    cmd.arg(target_url)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -436,52 +499,360 @@ pub async fn fetch_x_creator_media(
         buf
     });
 
-    let status = if let Some(rx) = cancel_rx {
-        tokio::select! {
-            _ = rx => {
+    let status = tokio::select! {
+        _ = cancel_watch.changed() => {
+            if *cancel_watch.borrow() {
                 let _ = child.kill().await;
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err("Fetch canceled by user".to_string());
             }
-            res = child.wait() => {
-                res.map_err(|e| format!("gallery-dl process failed: {}", e))?
-            }
+            child.wait().await.map_err(|e| format!("gallery-dl process failed: {}", e))?
         }
-    } else {
-        child
-            .wait()
-            .await
-            .map_err(|e| format!("gallery-dl process failed: {}", e))?
+        res = child.wait() => {
+            res.map_err(|e| format!("gallery-dl process failed: {}", e))?
+        }
     };
 
     let stdout_bytes = stdout_task.await.unwrap_or_default();
     let stderr_bytes = stderr_task.await.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+
+    // Immediately surface clear cookie/auth/rate-limit diagnostics
     if let Some(diag) = diagnose_cookie_stderr(&stderr) {
         return Err(diag);
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let parsed_val: Value = serde_json::from_str(&stdout).map_err(|_| {
-        if !stderr.trim().is_empty() {
-            format!("gallery-dl error: {}", stderr.lines().take(4).collect::<Vec<_>>().join(" | "))
-        } else {
-            "未返回任何媒体内容。请确认已在「设置 → Cookie 认证」保存有效的 X 登录凭证。".to_string()
+    let parsed_val: Value = match serde_json::from_str(&stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(GdlRunOutcome {
+                handle: initial_handle.to_string(),
+                display_name: initial_handle.to_string(),
+                avatar_url: String::new(),
+                items: Vec::new(),
+                stderr,
+                success: status.success(),
+            });
         }
-    })?;
+    };
 
-    let (handle, display_name, avatar_url, mut items) = parse_gallery_dl_x_json(
+    let (handle, display_name, avatar_url, items) = parse_gallery_dl_x_json(
         &parsed_val,
-        &initial_handle,
+        initial_handle,
         req.date_start.as_deref(),
         req.date_end.as_deref(),
     );
 
-    if items.is_empty() && (!status.success() || stderr.to_lowercase().contains("[error]")) {
-        let detail = stderr.lines().take(4).collect::<Vec<_>>().join(" | ");
+    Ok(GdlRunOutcome {
+        handle,
+        display_name,
+        avatar_url,
+        items,
+        stderr,
+        success: status.success(),
+    })
+}
+
+/// Merges X media items from multiple endpoints (e.g. `/media` + `/media?filter=video` + `/posts`),
+/// deduplicating by normalized media URL and preventing primary-key collisions on `id`.
+pub fn merge_x_media_items(primary: Vec<XMediaItem>, extra: Vec<XMediaItem>) -> Vec<XMediaItem> {
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for mut item in primary.into_iter().chain(extra.into_iter()) {
+        let url_key = item.media_url.trim().to_string();
+        if !url_key.is_empty() && !seen_urls.insert(url_key) {
+            continue;
+        }
+        if !seen_ids.insert(item.id.clone()) {
+            // Different media URL collided on `tweetId_num` across endpoints -> assign unique suffix
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{}_m{}", item.id, suffix);
+                if seen_ids.insert(candidate.clone()) {
+                    item.id = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        merged.push(item);
+    }
+
+    // Sort newest first by date, then numeric tweet_id descending
+    merged.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| {
+                let aid = a.tweet_id.parse::<u128>().unwrap_or(0);
+                let bid = b.tweet_id.parse::<u128>().unwrap_or(0);
+                bid.cmp(&aid)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
+}
+
+/// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
+/// via `gallery-dl --dump-json` with automatic multi-strategy fallback for video-only accounts
+/// (X's split `UserVideoTimeline` `/media?filter=video` and `UserOriginalsTimeline` `/posts`).
+pub async fn fetch_x_creator_media(
+    req: &XFetchRequest,
+    settings: &AppSettings,
+    engines_dir: &Path,
+    runtime_cookie_path: &Path,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<XFetchResult, String> {
+    let single_tweet_url = extract_single_tweet_url(&req.input);
+    let initial_handle = normalize_x_handle(&req.input);
+    if initial_handle.is_empty() {
+        return Err("Please enter a valid X username, profile URL, or tweet URL".to_string());
+    }
+
+    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
+        .ok_or_else(|| {
+            "gallery-dl is not installed yet. Open Settings -> Engine Manager to install it with one click."
+                .to_string()
+        })?;
+
+    // Bridge optional oneshot cancellation into a multi-pass watch channel
+    let (cancel_tx, mut cancel_watch) = tokio::sync::watch::channel(false);
+    if let Some(rx) = cancel_rx {
+        tokio::spawn(async move {
+            let _ = rx.await;
+            let _ = cancel_tx.send(true);
+        });
+    }
+
+    let mut handle = initial_handle.clone();
+    let mut display_name = initial_handle.clone();
+    let mut avatar_url = String::new();
+    let mut items: Vec<XMediaItem>;
+    let mut last_stderr: String;
+    let mut any_success = false;
+
+    let absorb_profile = |out: &GdlRunOutcome,
+                          h: &mut String,
+                          dn: &mut String,
+                          av: &mut String| {
+        if (h.is_empty() || h == "unknown") && !out.handle.is_empty() && out.handle != "unknown" {
+            *h = out.handle.clone();
+        }
+        if (dn.is_empty() || dn == h || dn == "unknown")
+            && !out.display_name.is_empty()
+            && out.display_name != "unknown"
+        {
+            *dn = out.display_name.clone();
+        }
+        if av.is_empty() && !out.avatar_url.is_empty() {
+            *av = out.avatar_url.clone();
+        }
+    };
+
+    if let Some(ref tweet_url) = single_tweet_url {
+        let out = run_gallery_dl_x_query(
+            &gdl,
+            tweet_url,
+            &initial_handle,
+            req,
+            settings,
+            runtime_cookie_path,
+            true,
+            &mut cancel_watch,
+        )
+        .await?;
+        absorb_profile(&out, &mut handle, &mut display_name, &mut avatar_url);
+        any_success = out.success;
+        last_stderr = out.stderr;
+        items = out.items;
+    } else if req.deep_search_mode {
+        let mut date_clause = String::new();
+        if let Some(s) = &req.date_start {
+            if !s.is_empty() {
+                date_clause.push_str(&format!(" since:{}", s));
+            }
+        }
+        if let Some(e) = &req.date_end {
+            if !e.is_empty() {
+                date_clause.push_str(&format!(" until:{}", e));
+            }
+        }
+        let q1 = format!("from:{} filter:media{}", initial_handle, date_clause);
+        let url1 = format!("https://x.com/search?q={}&f=live", urlencoding_simple(&q1));
+        let out1 = run_gallery_dl_x_query(
+            &gdl,
+            &url1,
+            &initial_handle,
+            req,
+            settings,
+            runtime_cookie_path,
+            false,
+            &mut cancel_watch,
+        )
+        .await?;
+        absorb_profile(&out1, &mut handle, &mut display_name, &mut avatar_url);
+        any_success |= out1.success;
+        last_stderr = out1.stderr;
+        items = out1.items;
+
+        let video_count = items.iter().filter(|i| i.media_type != "image").count();
+        if items.is_empty() || video_count == 0 {
+            let q2 = format!("from:{} filter:native_video{}", initial_handle, date_clause);
+            let url2 = format!("https://x.com/search?q={}&f=live", urlencoding_simple(&q2));
+            if let Ok(out2) = run_gallery_dl_x_query(
+                &gdl,
+                &url2,
+                &handle,
+                req,
+                settings,
+                runtime_cookie_path,
+                false,
+                &mut cancel_watch,
+            )
+            .await
+            {
+                absorb_profile(&out2, &mut handle, &mut display_name, &mut avatar_url);
+                any_success |= out2.success;
+                if !out2.items.is_empty() {
+                    items = merge_x_media_items(items, out2.items);
+                }
+            }
+        }
+    } else {
+        // Standard profile fetch:
+        // - With retweets: `/all` (UserTweetsAndReplies, fallback `/tweets` for older gallery-dl)
+        // - Without retweets: `/media` first, then automatically probe `/media?filter=video`
+        //   (X's 2026 dedicated UserVideoTimeline) and `/posts` (UserOriginalsTimeline, fallback `/tweets`)
+        //   whenever `/media` returns empty or 0 videos!
+        let primary_url = if req.include_retweets {
+            format!("https://x.com/{}/all", initial_handle)
+        } else {
+            format!("https://x.com/{}/media", initial_handle)
+        };
+
+        let out1 = run_gallery_dl_x_query(
+            &gdl,
+            &primary_url,
+            &initial_handle,
+            req,
+            settings,
+            runtime_cookie_path,
+            false,
+            &mut cancel_watch,
+        )
+        .await?;
+        absorb_profile(&out1, &mut handle, &mut display_name, &mut avatar_url);
+        any_success |= out1.success;
+        last_stderr = out1.stderr;
+        items = out1.items;
+
+        if req.include_retweets {
+            // Older gallery-dl versions (< 1.32.22) don't support `/all` -> fallback to `/tweets`
+            if items.is_empty() {
+                let fallback_url = format!("https://x.com/{}/tweets", initial_handle);
+                if let Ok(out2) = run_gallery_dl_x_query(
+                    &gdl,
+                    &fallback_url,
+                    &handle,
+                    req,
+                    settings,
+                    runtime_cookie_path,
+                    false,
+                    &mut cancel_watch,
+                )
+                .await
+                {
+                    absorb_profile(&out2, &mut handle, &mut display_name, &mut avatar_url);
+                    any_success |= out2.success;
+                    if !out2.stderr.trim().is_empty() {
+                        last_stderr = out2.stderr;
+                    }
+                    if !out2.items.is_empty() {
+                        items = merge_x_media_items(items, out2.items);
+                    }
+                }
+            }
+        } else {
+            let mut video_count = items.iter().filter(|i| i.media_type != "image").count();
+
+            // Fallback Pass 1: X's 2026 dedicated Videos tab (`UserVideoTimeline`)
+            if items.is_empty() || video_count == 0 {
+                let video_tab_url = format!("https://x.com/{}/media?filter=video", initial_handle);
+                if let Ok(out_vid) = run_gallery_dl_x_query(
+                    &gdl,
+                    &video_tab_url,
+                    &handle,
+                    req,
+                    settings,
+                    runtime_cookie_path,
+                    false,
+                    &mut cancel_watch,
+                )
+                .await
+                {
+                    absorb_profile(&out_vid, &mut handle, &mut display_name, &mut avatar_url);
+                    any_success |= out_vid.success;
+                    if !out_vid.items.is_empty() {
+                        items = merge_x_media_items(items, out_vid.items);
+                        video_count = items.iter().filter(|i| i.media_type != "image").count();
+                    }
+                }
+            }
+
+            // Fallback Pass 2: Full posts timeline (`/posts` -> `UserOriginalsTimeline`, or `/tweets` on older gallery-dl)
+            // Captures videos in quote-tweets, video cards, pinned posts, or accounts where UserMedia omits videos.
+            if items.is_empty() || video_count == 0 {
+                let mut got_posts = false;
+                for candidate in [
+                    format!("https://x.com/{}/posts", initial_handle),
+                    format!("https://x.com/{}/tweets", initial_handle),
+                ] {
+                    if let Ok(out_posts) = run_gallery_dl_x_query(
+                        &gdl,
+                        &candidate,
+                        &handle,
+                        req,
+                        settings,
+                        runtime_cookie_path,
+                        false,
+                        &mut cancel_watch,
+                    )
+                    .await
+                    {
+                        absorb_profile(&out_posts, &mut handle, &mut display_name, &mut avatar_url);
+                        any_success |= out_posts.success;
+                        if !out_posts.items.is_empty() {
+                            items = merge_x_media_items(items, out_posts.items);
+                            got_posts = true;
+                            break;
+                        }
+                        if out_posts.success {
+                            // Endpoint is supported by this gallery-dl version; no need to hit legacy alias
+                            got_posts = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = got_posts;
+            }
+        }
+    }
+
+    // Re-align item creator_handle if profile handle was resolved in a later pass
+    for it in &mut items {
+        if !handle.is_empty() && handle != "unknown" {
+            it.creator_handle = handle.clone();
+        }
+    }
+
+    if items.is_empty() && (!any_success || last_stderr.to_lowercase().contains("[error]")) {
+        let detail = last_stderr.lines().take(4).collect::<Vec<_>>().join(" | ");
         return Err(if detail.is_empty() {
-            "X 媒体拉取失败或权限不足，请前往「设置 → Cookie 认证」重新保存有效 Cookie。".to_string()
+            "X 媒体拉取失败或权限不足，请前往「设置 → Cookie 认证」重新保存有效 Cookie，并在「引擎管理器」更新 gallery-dl 到最新版。"
+                .to_string()
         } else {
             format!("X 拉取失败：{}", detail)
         });
@@ -491,8 +862,15 @@ pub async fn fetch_x_creator_media(
         items.truncate(req.max_items);
     }
 
-    let warning = if items.is_empty() && !stderr.trim().is_empty() {
-        Some(stderr.lines().take(3).collect::<Vec<_>>().join(" "))
+    let warning = if items.is_empty() {
+        if !last_stderr.trim().is_empty() {
+            Some(last_stderr.lines().take(3).collect::<Vec<_>>().join(" "))
+        } else {
+            Some(
+                "未抓取到媒体内容（已自动尝试媒体页、视频页与主贴时间线）。建议：1) 勾选「包含引用推文」或「包含转推」重试；2) 在「设置 → 引擎管理器」一键更新 gallery-dl 到最新版；3) 确认 X Cookie 有效且该账号非私密/空号。"
+                    .to_string(),
+            )
+        }
     } else {
         None
     };
@@ -698,24 +1076,73 @@ mod tests {
 
     #[test]
     fn test_multi_video_tweet_distinct_previews() {
+        // Real gallery-dl emits enumerate(files, 1): video1=1, preview1=2, video2=3, preview2=4
         let sample = json!([
             [3, "https://video.twimg.com/v1.mp4", {
                 "tweet_id": 2001, "num": 1, "type": "video", "extension": "mp4", "date": "2026-12-25"
             }],
             [3, "https://pbs.twimg.com/thumb1.jpg?name=orig", {
-                "tweet_id": 2001, "num": 1, "type": "preview", "extension": "jpg", "date": "2026-12-25"
+                "tweet_id": 2001, "num": 2, "type": "preview", "extension": "jpg", "date": "2026-12-25"
             }],
             [3, "https://video.twimg.com/v2.mp4", {
-                "tweet_id": 2001, "num": 2, "type": "video", "extension": "mp4", "date": "2026-12-25"
+                "tweet_id": 2001, "num": 3, "type": "video", "extension": "mp4", "date": "2026-12-25"
             }],
             [3, "https://pbs.twimg.com/thumb2.jpg?name=orig", {
-                "tweet_id": 2001, "num": 2, "type": "preview", "extension": "jpg", "date": "2026-12-25"
+                "tweet_id": 2001, "num": 4, "type": "preview", "extension": "jpg", "date": "2026-12-25"
             }]
         ]);
         let (_, _, _, items) = parse_gallery_dl_x_json(&sample, "userA", None, None);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].thumb_url, "https://pbs.twimg.com/thumb1.jpg?name=small");
         assert_eq!(items[1].thumb_url, "https://pbs.twimg.com/thumb2.jpg?name=small");
+    }
+
+    #[test]
+    fn test_ytdl_card_video_and_skip_text_blobs() {
+        let sample = json!([
+            [3, "text:<html>article</html>", {
+                "tweet_id": 3001, "num": 1, "type": "article:html", "extension": "html", "date": "2026-12-28"
+            }],
+            [3, "ytdl:https://x.com/i/web/status/3002", {
+                "tweet_id": 3002, "num": 1, "date": "2026-12-29", "content": "Card video"
+            }]
+        ]);
+        let (_, _, _, items) = parse_gallery_dl_x_json(&sample, "shuguoai", None, None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].tweet_id, "3002");
+        assert_eq!(items[0].media_type, "video");
+    }
+
+    #[test]
+    fn test_merge_x_media_items_dedup_and_sort() {
+        let a = XMediaItem {
+            id: "100_1".into(),
+            creator_handle: "shuguoai".into(),
+            tweet_id: "100".into(),
+            media_type: "video".into(),
+            date: "2026-12-20".into(),
+            title: "v1".into(),
+            thumb_url: "".into(),
+            media_url: "https://video.twimg.com/a.mp4".into(),
+            resolution: "".into(),
+            duration_sec: 10,
+            size_bytes: 0,
+            archived: false,
+            metadata_json: "{}".into(),
+        };
+        let b_dup = a.clone();
+        let c_newer = XMediaItem {
+            id: "1000_1".into(),
+            tweet_id: "1000".into(),
+            date: "2026-12-20".into(),
+            media_url: "https://video.twimg.com/b.mp4".into(),
+            ..a.clone()
+        };
+        let merged = merge_x_media_items(vec![a], vec![b_dup, c_newer]);
+        assert_eq!(merged.len(), 2);
+        // Numeric tweet_id descending: 1000 before 100
+        assert_eq!(merged[0].tweet_id, "1000");
+        assert_eq!(merged[1].tweet_id, "100");
     }
 
     #[test]

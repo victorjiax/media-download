@@ -95,9 +95,10 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 export function App() {
   const [page, setPage] = useState<NavPage>("x");
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [bootstrap, setBootstrap] = useState<AppBootstrapInfo>({
     settings: DEFAULT_SETTINGS,
-    appVersion: "1.2.0",
+    appVersion: "1.2.3",
     isPortable: false,
     dataDir: "",
     archiveCount: 0,
@@ -125,6 +126,20 @@ export function App() {
 
   const settings = bootstrap.settings;
   const t = getDict(settings.language);
+
+  const navigateTo = useCallback(
+    (nextPage: NavPage) => {
+      if (nextPage === page) return;
+      if (page === "settings" && settingsDirty) {
+        if (!window.confirm(t.settings.unsavedLeaveConfirm)) {
+          return;
+        }
+        setSettingsDirty(false);
+      }
+      setPage(nextPage);
+    },
+    [page, settingsDirty, t.settings.unsavedLeaveConfirm]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -426,21 +441,23 @@ export function App() {
           </button>
 
           <button
-            onClick={() => setPage("settings")}
+            onClick={() => navigateTo("settings")}
+            title={bootstrap.effectiveProxy || settings.proxyUrl || t.header.proxyUnset}
             className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-card border border-border hover:border-primary cursor-pointer"
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                settings.proxyUrl ? "bg-success" : "bg-muted"
+                settings.proxyUrl || bootstrap.effectiveProxy ? "bg-success" : "bg-muted"
               }`}
             />
-            <span className="font-mono text-muted">
-              {settings.proxyUrl || t.header.proxyUnset}
+            <span className="font-mono text-muted max-w-[200px] truncate">
+              {settings.proxyUrl ||
+                (bootstrap.effectiveProxy ? t.header.systemProxyAuto : t.header.proxyUnset)}
             </span>
           </button>
 
           <button
-            onClick={() => setPage("queue")}
+            onClick={() => navigateTo("queue")}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-card border border-border hover:border-primary cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-primary" />
@@ -471,7 +488,7 @@ export function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setPage(item.id)}
+                  onClick={() => navigateTo(item.id)}
                   className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition cursor-pointer ${
                     active
                       ? "bg-primary/15 text-primary font-semibold"
@@ -570,7 +587,7 @@ export function App() {
                     : t.engineBanner.initAll}
                 </button>
                 <button
-                  onClick={() => setPage("settings")}
+                  onClick={() => navigateTo("settings")}
                   className="px-2.5 py-1 rounded-lg bg-card border border-border hover:border-primary cursor-pointer"
                 >
                   {t.engineBanner.goSettings}
@@ -592,7 +609,7 @@ export function App() {
               prefillUrl={prefill?.target === "x" ? prefill.url : undefined}
               onConsumePrefill={() => setPrefill(null)}
               onNotify={showToast}
-              onNavigateQueue={() => setPage("queue")}
+              onNavigateQueue={() => navigateTo("queue")}
             />
           )}
           {page === "tg" && (
@@ -603,7 +620,7 @@ export function App() {
               prefillUrl={prefill?.target === "tg" ? prefill.url : undefined}
               onConsumePrefill={() => setPrefill(null)}
               onNotify={showToast}
-              onNavigateQueue={() => setPage("queue")}
+              onNavigateQueue={() => navigateTo("queue")}
             />
           )}
           {page === "web" && (
@@ -612,14 +629,14 @@ export function App() {
               prefillUrl={prefill?.target === "web" ? prefill.url : undefined}
               onConsumePrefill={() => setPrefill(null)}
               onNotify={showToast}
-              onNavigateQueue={() => setPage("queue")}
+              onNavigateQueue={() => navigateTo("queue")}
             />
           )}
           {page === "subs" && (
             <SubscriptionsPage
               t={t}
               onNotify={showToast}
-              onNavigateQueue={() => setPage("queue")}
+              onNavigateQueue={() => navigateTo("queue")}
             />
           )}
           {page === "queue" && (
@@ -643,6 +660,7 @@ export function App() {
               onSaveSettings={handleSaveSettings}
               onRefreshBootstrap={refreshBootstrap}
               onEnginesChanged={refreshEngineBanner}
+              onUnsavedChange={setSettingsDirty}
               onNotify={showToast}
             />
           )}
@@ -680,7 +698,7 @@ export function App() {
                     ? "tg"
                     : "web";
                 setPrefill({ target, url: clipboardAlert.url });
-                setPage(target);
+                navigateTo(target);
                 setClipboardAlert(null);
               }}
               className="px-3 py-1 rounded bg-primary text-primary-fg font-medium cursor-pointer"

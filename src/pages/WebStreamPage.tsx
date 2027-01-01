@@ -84,6 +84,11 @@ export function WebStreamPage({
 
     const requests: EnqueueTaskRequest[] = [];
     if (result.isPlaylist) {
+      const playlistOpts = {
+        ...baseOpts,
+        videoFormat: "",
+        audioFormat: "",
+      };
       const chosen = result.playlistEntries.filter((e) => selectedPlaylistIdx.has(e.index));
       for (const entry of chosen) {
         requests.push({
@@ -96,7 +101,7 @@ export function WebStreamPage({
           mediaId: entry.id || String(entry.index),
           ext: mode === "audio" ? audioCodec : "mp4",
           isLivestream: false,
-          payload: baseOpts,
+          payload: playlistOpts,
         });
       }
     } else {
@@ -213,6 +218,7 @@ export function WebStreamPage({
                       embedMetadata,
                       downloadSubs,
                       useCookies,
+                      useAutoTitle: true,
                       referer: referer.trim() || undefined,
                       userAgent: userAgent.trim() || undefined,
                     },

@@ -87,6 +87,7 @@ export interface AppBootstrapInfo {
   hasXCookie: boolean;
   xCookieHasAuthToken?: boolean;
   hasTgApiHash: boolean;
+  effectiveProxy?: string;
 }
 
 export interface EngineInfo {

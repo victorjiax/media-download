@@ -18,7 +18,7 @@ import {
   X as XIcon,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import { api, formatDuration, isTauriRuntime, proxyThumbUrl } from "../lib/api";
+import { api, formatDuration, isTauriRuntime, proxyMediaUrl, proxyThumbUrl } from "../lib/api";
 import type { AppSettings, EnqueueTaskRequest, XCreatorHistory, XMediaItem } from "../types";
 
 interface Props {
@@ -52,6 +52,8 @@ export function XPage({
   const [dateEnd, setDateEnd] = useState("");
   const [mediaType, setMediaType] = useState<"all" | "image" | "video" | "gif">("all");
   const [includeRetweets, setIncludeRetweets] = useState(false);
+  const [includeQuotes, setIncludeQuotes] = useState(false);
+  const [maxItems, setMaxItems] = useState<number>(180);
   const [deepSearch, setDeepSearch] = useState(false);
   const [skipArchived, setSkipArchived] = useState(settings.skipArchived);
 
@@ -60,6 +62,7 @@ export function XPage({
   const [failedAvatars, setFailedAvatars] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<XMediaItem | null>(null);
   const [lightboxFallback, setLightboxFallback] = useState(false);
+  const [videoPreviewErr, setVideoPreviewErr] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearList, setConfirmClearList] = useState(false);
   const [showBatch, setShowBatch] = useState(false);
@@ -120,18 +123,36 @@ export function XPage({
     );
   }, [creators, historyQuery]);
 
-  const filteredMedia = useMemo(() => {
+  const activeScopeMedia = useMemo(() => {
     return mediaItems.filter((item) => {
       if (activeCreator !== "ALL" && item.creatorHandle.toLowerCase() !== activeCreator.toLowerCase()) {
         return false;
       }
+      return true;
+    });
+  }, [mediaItems, activeCreator]);
+
+  const mediaTypeCounts = useMemo(() => {
+    let video = 0;
+    let image = 0;
+    let gif = 0;
+    for (const m of activeScopeMedia) {
+      if (m.mediaType === "video") video += 1;
+      else if (m.mediaType === "gif") gif += 1;
+      else image += 1;
+    }
+    return { video, image, gif };
+  }, [activeScopeMedia]);
+
+  const filteredMedia = useMemo(() => {
+    return activeScopeMedia.filter((item) => {
       if (mediaType !== "all" && item.mediaType !== mediaType) return false;
       if (dateStart && item.date && item.date < dateStart) return false;
       if (dateEnd && item.date && item.date > dateEnd) return false;
       if (skipArchived && item.archived) return false;
       return true;
     });
-  }, [mediaItems, activeCreator, mediaType, dateStart, dateEnd, skipArchived]);
+  }, [activeScopeMedia, mediaType, dateStart, dateEnd, skipArchived]);
 
   const visibleMedia = useMemo(
     () => filteredMedia.slice(0, visibleCount),
@@ -145,6 +166,7 @@ export function XPage({
   // Keyboard navigation in Lightbox (Esc, ArrowLeft, ArrowRight)
   useEffect(() => {
     setLightboxFallback(false);
+    setVideoPreviewErr(false);
     if (!previewItem) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -172,8 +194,9 @@ export function XPage({
         dateStart: dateStart || undefined,
         dateEnd: dateEnd || undefined,
         includeRetweets,
+        includeQuotes,
         deepSearchMode: deepSearch,
-        maxItems: 180,
+        maxItems,
       });
       setActiveCreator(res.handle);
       await refreshHistoryAndCache(res.handle);
@@ -340,12 +363,14 @@ export function XPage({
           ? {
               mode: "merge",
               useCookies: true,
+              tweetUrl: `https://x.com/${item.creatorHandle}/status/${item.tweetId}`,
               caption: item.title,
               publishDate: item.date,
             }
           : {
               directMedia: true,
               isGif: item.mediaType === "gif",
+              tweetUrl: `https://x.com/${item.creatorHandle}/status/${item.tweetId}`,
               caption: item.title,
               publishDate: item.date,
             },
@@ -564,8 +589,9 @@ export function XPage({
                             dateStart: dateStart || undefined,
                             dateEnd: dateEnd || undefined,
                             includeRetweets,
+                            includeQuotes,
                             deepSearchMode: deepSearch,
-                            maxItems: 80,
+                            maxItems,
                           });
                           total += res.items.length;
                           okCount += 1;
@@ -660,6 +686,15 @@ export function XPage({
               <label className="inline-flex items-center gap-1.5 text-muted cursor-pointer">
                 <input
                   type="checkbox"
+                  checked={includeQuotes}
+                  onChange={(e) => setIncludeQuotes(e.target.checked)}
+                  className="accent-primary"
+                />
+                {t.x.includeQuotes}
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-muted cursor-pointer">
+                <input
+                  type="checkbox"
                   checked={deepSearch}
                   onChange={(e) => setDeepSearch(e.target.checked)}
                   className="accent-primary"
@@ -675,19 +710,37 @@ export function XPage({
                 />
                 {t.x.skipArchived}
               </label>
+              <label className="inline-flex items-center gap-1.5 text-muted">
+                <span>{t.x.fetchLimit}</span>
+                <select
+                  value={maxItems}
+                  onChange={(e) => setMaxItems(Number(e.target.value) || 180)}
+                  className="px-1.5 py-0.5 rounded bg-bg border border-border font-mono text-xs text-fg"
+                >
+                  <option value={80}>80</option>
+                  <option value={180}>180</option>
+                  <option value={500}>500</option>
+                  <option value={1000}>1000</option>
+                </select>
+              </label>
             </div>
           </div>
         </div>
 
         {/* Active Creator Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-sm">
               {activeCreator === "ALL" ? t.x.allCreators : `@${activeCreator}`}
             </span>
             <span className="px-2 py-0.5 rounded bg-secondary font-mono text-muted">
               {filteredMedia.length}
             </span>
+            {activeScopeMedia.length > 0 && (
+              <span className="text-[11px] font-mono text-muted">
+                ({t.x.typeVideo} {mediaTypeCounts.video} · {t.x.typeImage} {mediaTypeCounts.image} · {t.x.typeGif} {mediaTypeCounts.gif})
+              </span>
+            )}
             <span className="hidden sm:inline text-muted">· {t.x.shiftHint}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -756,9 +809,33 @@ export function XPage({
 
         {/* Media Preview Grid OR Compact List */}
         {filteredMedia.length === 0 ? (
-          <div className="py-16 rounded-xl border border-dashed border-border bg-card text-center space-y-1.5">
-            <div className="text-sm font-medium text-muted">{t.x.emptyList}</div>
-            <div className="text-xs text-muted">{t.x.emptyListHint}</div>
+          <div className="py-16 rounded-xl border border-dashed border-border bg-card text-center space-y-2.5">
+            {activeScopeMedia.length > 0 ? (
+              <>
+                <div className="text-sm font-medium text-fg">
+                  {t.x.filteredEmptyHint} ({activeScopeMedia.length})
+                </div>
+                <div className="text-xs text-muted font-mono">
+                  {t.x.typeVideo} {mediaTypeCounts.video} · {t.x.typeImage} {mediaTypeCounts.image} · {t.x.typeGif} {mediaTypeCounts.gif}
+                </div>
+                <button
+                  onClick={() => {
+                    setMediaType("all");
+                    setDateStart("");
+                    setDateEnd("");
+                    setSkipArchived(false);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg text-xs font-semibold hover:opacity-90 cursor-pointer"
+                >
+                  {t.x.resetFilters}
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="text-sm font-medium text-muted">{t.x.emptyList}</div>
+                <div className="text-xs text-muted">{t.x.emptyListHint}</div>
+              </>
+            )}
           </div>
         ) : viewMode === "grid" ? (
           <div className="space-y-3">
@@ -1001,7 +1078,23 @@ export function XPage({
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                 )}
-                {(previewItem.thumbUrl || previewItem.mediaType === "image") ? (
+                {previewItem.mediaType !== "image" &&
+                previewItem.mediaUrl.startsWith("http") &&
+                !previewItem.mediaUrl.toLowerCase().includes(".m3u8") &&
+                !videoPreviewErr ? (
+                  <video
+                    key={previewItem.id}
+                    src={proxyMediaUrl(previewItem.mediaUrl)}
+                    poster={previewItem.thumbUrl ? proxyThumbUrl(previewItem.thumbUrl) : undefined}
+                    controls
+                    autoPlay
+                    muted={previewItem.mediaType === "gif"}
+                    loop={previewItem.mediaType === "gif"}
+                    playsInline
+                    onError={() => setVideoPreviewErr(true)}
+                    className="max-h-[52vh] max-w-full rounded bg-black"
+                  />
+                ) : previewItem.thumbUrl || previewItem.mediaType === "image" ? (
                   (() => {
                     const hdUrl =
                       previewItem.mediaType === "image"
@@ -1012,20 +1105,28 @@ export function XPage({
                     const srcUrl =
                       lightboxFallback && previewItem.thumbUrl ? previewItem.thumbUrl : hdUrl || previewItem.thumbUrl;
                     return (
-                      <img
-                        src={proxyThumbUrl(srcUrl)}
-                        alt={previewItem.title}
-                        onError={() => {
-                          if (!lightboxFallback && previewItem.thumbUrl && srcUrl !== previewItem.thumbUrl) {
-                            setLightboxFallback(true);
-                          }
-                        }}
-                        className="max-h-[52vh] max-w-full object-contain rounded"
-                      />
+                      <div className="flex flex-col items-center gap-2">
+                        <img
+                          src={proxyThumbUrl(srcUrl)}
+                          alt={previewItem.title}
+                          onError={() => {
+                            if (!lightboxFallback && previewItem.thumbUrl && srcUrl !== previewItem.thumbUrl) {
+                              setLightboxFallback(true);
+                            }
+                          }}
+                          className="max-h-[48vh] max-w-full object-contain rounded"
+                        />
+                        {previewItem.mediaType !== "image" && (
+                          <span className="text-[11px] text-muted">{t.x.videoPreviewFallback}</span>
+                        )}
+                      </div>
                     );
                   })()
                 ) : (
-                  <Film className="w-12 h-12 text-muted my-12" />
+                  <div className="flex flex-col items-center gap-2 my-10">
+                    <Film className="w-12 h-12 text-muted" />
+                    <span className="text-[11px] text-muted">{t.x.videoPreviewFallback}</span>
+                  </div>
                 )}
                 {curIdx >= 0 && curIdx < filteredMedia.length - 1 && (
                   <button

@@ -266,10 +266,11 @@ fn build_check_result(
 async fn try_fetch_manifest_url(
     client: &reqwest::Client,
     url: &str,
+    timeout_secs: u64,
 ) -> Result<LatestManifest, String> {
     let resp = client
         .get(url)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs))
         .header("Accept", "application/json")
         .send()
         .await
@@ -285,7 +286,7 @@ async fn try_fetch_manifest_url(
 async fn try_fetch_github_api(client: &reqwest::Client) -> Result<LatestManifest, String> {
     let resp = client
         .get(GITHUB_API_LATEST_URL)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(8))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -308,7 +309,7 @@ async fn try_fetch_github_api(client: &reqwest::Client) -> Result<LatestManifest
                 None
             }
         }) {
-            if let Ok(r) = client.get(sum_url).timeout(Duration::from_secs(8)).send().await {
+            if let Ok(r) = client.get(sum_url).timeout(Duration::from_secs(6)).send().await {
                 if r.status().is_success() {
                     if let Ok(txt) = r.text().await {
                         apply_sha256sums_to_manifest(&mut manifest, &txt);
@@ -342,7 +343,7 @@ pub fn apply_sha256sums_to_manifest(manifest: &mut LatestManifest, sums_text: &s
     }
 }
 
-/// Checks GitHub directly first; if direct GitHub is unreachable, automatically falls back
+/// Checks GitHub directly first (6s fast probe); if direct GitHub is unreachable, jumps immediately
 /// through all enabled `settings.update_proxies` acceleration sites.
 pub async fn check_for_updates(
     settings: &AppSettings,
@@ -350,21 +351,30 @@ pub async fn check_for_updates(
 ) -> Result<UpdateCheckResult, String> {
     let client = build_http_client(&settings.proxy_url)?;
     let mut errors: Vec<String> = Vec::new();
+    let mut direct_http_404 = false;
 
-    // 1. Direct GitHub latest.json manifest (fast, no API rate limit)
-    match try_fetch_manifest_url(&client, LATEST_MANIFEST_URL).await {
+    // 1. Direct GitHub latest.json manifest (fast 6s probe, no API rate limit)
+    match try_fetch_manifest_url(&client, LATEST_MANIFEST_URL, 6).await {
         Ok(manifest) => {
             return build_check_result(manifest, is_portable, "GitHub 直连".to_string());
         }
-        Err(e) => errors.push(format!("Direct latest.json: {}", e)),
+        Err(e) => {
+            if e.contains("HTTP 404") {
+                direct_http_404 = true;
+            }
+            errors.push(format!("Direct latest.json: {}", e));
+        }
     }
 
-    // 2. Direct GitHub Releases API (supports releases before latest.json existed)
-    match try_fetch_github_api(&client).await {
-        Ok(manifest) => {
-            return build_check_result(manifest, is_portable, "GitHub 直连 (API)".to_string());
+    // 2. Direct GitHub Releases API ONLY when direct GitHub responded (404 missing latest.json);
+    //    if direct GitHub timed out / blocked, jump straight to proxy mirrors instead of waiting twice!
+    if direct_http_404 {
+        match try_fetch_github_api(&client).await {
+            Ok(manifest) => {
+                return build_check_result(manifest, is_portable, "GitHub 直连 (API)".to_string());
+            }
+            Err(e) => errors.push(format!("Direct GitHub API: {}", e)),
         }
-        Err(e) => errors.push(format!("Direct GitHub API: {}", e)),
     }
 
     // 3. Fallback through enabled GitHub acceleration / proxy mirrors
@@ -374,7 +384,7 @@ pub async fn check_for_updates(
         .filter(|p| p.enabled && is_valid_http_proxy_base(&p.base_url))
     {
         let proxied_manifest = apply_github_proxy(LATEST_MANIFEST_URL, &proxy.base_url);
-        match try_fetch_manifest_url(&client, &proxied_manifest).await {
+        match try_fetch_manifest_url(&client, &proxied_manifest, 10).await {
             Ok(manifest) => {
                 return build_check_result(
                     manifest,

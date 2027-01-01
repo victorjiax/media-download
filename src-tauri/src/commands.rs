@@ -68,6 +68,16 @@ pub struct AppBootstrapInfo {
     pub has_x_cookie: bool,
     pub x_cookie_has_auth_token: bool,
     pub has_tg_api_hash: bool,
+    pub effective_proxy: String,
+}
+
+/// Self-heals `cookies.runtime.txt` from the DPAPI-encrypted secret store if missing.
+fn ensure_runtime_cookies_hydrated(state: &AppState) {
+    if !state.paths.runtime_cookie_path.exists() {
+        if let Some(cookies) = load_secret_file(&state.paths.secrets_dir, "x_cookies") {
+            let _ = fs::write(&state.paths.runtime_cookie_path, cookies.as_bytes());
+        }
+    }
 }
 
 #[tauri::command]
@@ -85,6 +95,7 @@ pub fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo
         .map(|s| s.has_x_auth_token)
         .unwrap_or(false);
     let has_tg_api_hash = load_secret_file(&state.paths.secrets_dir, "tg_api_hash").is_some();
+    let effective_proxy = resolve_effective_proxy(&settings.proxy_url);
     Ok(AppBootstrapInfo {
         settings,
         app_version: CURRENT_VERSION.to_string(),
@@ -94,6 +105,7 @@ pub fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo
         has_x_cookie,
         x_cookie_has_auth_token,
         has_tg_api_hash,
+        effective_proxy,
     })
 }
 
@@ -450,6 +462,7 @@ pub async fn test_proxy(proxy_url: String) -> Result<u128, String> {
 // ---- X (Twitter) Commands with History Creators ----
 #[tauri::command]
 pub async fn fetch_x_media(state: State<'_, AppState>, req: XFetchRequest) -> Result<XFetchResult, String> {
+    ensure_runtime_cookies_hydrated(&state);
     let settings = state.current_settings();
     state.log_line(&format!("Fetching X creator media: {}", req.input));
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -472,7 +485,10 @@ pub async fn fetch_x_media(state: State<'_, AppState>, req: XFetchRequest) -> Re
         *guard = None;
     }
     let res = res?;
-    state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url)?;
+    // Avoid polluting history sidebar with 0-item ghost creators on typos or empty handles
+    if !res.items.is_empty() || !res.avatar_url.is_empty() {
+        state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url)?;
+    }
     if !res.items.is_empty() {
         state.db.save_x_media_items(&res.items)?;
     }
@@ -518,6 +534,7 @@ pub fn clear_x_media_cache(state: State<'_, AppState>, handle: Option<String>) -
 // ---- Universal Web Streaming Commands ----
 #[tauri::command]
 pub async fn inspect_web_url(state: State<'_, AppState>, req: WebInspectRequest) -> Result<WebInspectResult, String> {
+    ensure_runtime_cookies_hydrated(&state);
     let settings = state.current_settings();
     state.log_line(&format!("Inspecting web stream URL: {}", req.url));
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -569,6 +586,15 @@ fn build_tg_cfg(state: &AppState) -> Result<Value, String> {
     }))
 }
 
+/// Ensures the Go MTProto sidecar is connected with the latest credentials & proxy settings.
+/// In `tg-engine`, `connect` is an O(1) no-op if already connected with identical config,
+/// and automatically reconnects if the app restarted or the user changed proxy settings.
+async fn ensure_tg_connected(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let cfg = build_tg_cfg(state)?;
+    state.tg.call(app, &state.paths.engines_dir, "connect", cfg).await?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn tg_auth_status(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let Ok(cfg) = build_tg_cfg(&state) else {
@@ -618,9 +644,10 @@ pub async fn tg_logout(app: AppHandle, state: State<'_, AppState>) -> Result<Val
 
 #[tauri::command]
 pub async fn tg_list_dialogs(app: AppHandle, state: State<'_, AppState>, limit: Option<i32>) -> Result<Value, String> {
+    ensure_tg_connected(&app, &state).await?;
     state
         .tg
-        .call(&app, &state.paths.engines_dir, "list_dialogs", json!({ "limit": limit.unwrap_or(100) }))
+        .call(&app, &state.paths.engines_dir, "list_dialogs", json!({ "limit": limit.unwrap_or(300) }))
         .await
 }
 
@@ -638,6 +665,7 @@ pub struct TgMessagesRequest {
 
 #[tauri::command]
 pub async fn tg_list_messages(app: AppHandle, state: State<'_, AppState>, req: TgMessagesRequest) -> Result<Value, String> {
+    ensure_tg_connected(&app, &state).await?;
     state
         .tg
         .call(
@@ -664,6 +692,7 @@ pub async fn tg_resolve_links(
     links: Vec<String>,
     expand_albums: bool,
 ) -> Result<Value, String> {
+    ensure_tg_connected(&app, &state).await?;
     state
         .tg
         .call(
@@ -825,14 +854,16 @@ pub async fn sync_subscription(
     let mut queued_count: i64 = 0;
 
     if sub.platform == "X" {
+        ensure_runtime_cookies_hydrated(&state);
         let res = fetch_x_creator_media(
             &XFetchRequest {
                 input: sub.source_key.clone(),
                 date_start: None,
                 date_end: None,
                 include_retweets: false,
+                include_quotes: false,
                 deep_search_mode: false,
-                max_items: 60,
+                max_items: 80,
             },
             &settings,
             &state.paths.engines_dir,
@@ -840,18 +871,23 @@ pub async fn sync_subscription(
             None,
         )
         .await?;
-        let _ = state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url);
+        if !res.items.is_empty() || !res.avatar_url.is_empty() {
+            let _ = state.db.upsert_x_creator(&res.handle, &res.display_name, &res.avatar_url);
+        }
         if !res.items.is_empty() {
             let _ = state.db.save_x_media_items(&res.items);
         }
         let mut newest = sub.last_cursor.clone();
+        let mut newest_num = newest.parse::<u128>().unwrap_or(0);
         for item in &res.items {
             let akey = format!("X:{}", item.id);
             if state.db.is_archived(&akey)? {
                 continue;
             }
-            if newest.is_empty() || item.tweet_id > newest {
+            let cur_num = item.tweet_id.parse::<u128>().unwrap_or(0);
+            if newest.is_empty() || cur_num > newest_num || (cur_num == 0 && item.tweet_id > newest) {
                 newest = item.tweet_id.clone();
+                newest_num = cur_num;
             }
             let is_ytdl_or_hls = item.media_url.starts_with("ytdl:")
                 || item.media_url.to_lowercase().contains(".m3u8");
@@ -882,19 +918,22 @@ pub async fn sync_subscription(
             } else {
                 "direct · MP4".to_string()
             };
+            let tweet_url = format!("https://x.com/{}/status/{}", item.creator_handle, item.tweet_id);
             let payload = if is_ytdl_or_hls {
                 json!({
                     "mode": "merge",
                     "useCookies": true,
                     "caption": item.title,
-                    "publishDate": item.date
+                    "publishDate": item.date,
+                    "tweetUrl": tweet_url
                 })
             } else {
                 json!({
                     "directMedia": true,
                     "isGif": item.media_type == "gif",
                     "caption": item.title,
-                    "publishDate": item.date
+                    "publishDate": item.date,
+                    "tweetUrl": tweet_url
                 })
             };
             let enq = state
@@ -929,6 +968,7 @@ pub async fn sync_subscription(
         }
         state.db.update_subscription_sync(&sub.id, &newest, queued_count)?;
     } else if sub.platform == "TG" {
+        ensure_tg_connected(&app, &state).await?;
         let extra: Value = serde_json::from_str(&sub.extra_json).unwrap_or(Value::Null);
         let peer_type = extra.get("peerType").and_then(|v| v.as_str()).unwrap_or("channel");
         let chat_id = extra
@@ -1014,6 +1054,7 @@ pub async fn sync_subscription(
             .db
             .update_subscription_sync(&sub.id, &newest_id.to_string(), queued_count)?;
     } else if sub.platform == "WEB" {
+        ensure_runtime_cookies_hydrated(&state);
         let inspected = inspect_web_stream(
             &WebInspectRequest {
                 url: sub.source_key.clone(),
@@ -1090,6 +1131,15 @@ pub fn delete_archived_entry(state: State<'_, AppState>, archive_key: String, de
         }
     }
     state.db.delete_archived_entry(&archive_key)
+}
+
+#[tauri::command]
+pub fn prune_missing_archived_media(state: State<'_, AppState>) -> Result<usize, String> {
+    let removed = state.db.prune_missing_archived_media()?;
+    if removed > 0 {
+        state.log_line(&format!("Pruned {} missing archive record(s)", removed));
+    }
+    Ok(removed)
 }
 
 #[tauri::command]

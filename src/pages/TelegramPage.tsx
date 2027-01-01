@@ -126,7 +126,7 @@ export function TelegramPage({
         if (!modeTouchedRef.current) {
           setMode("groups");
         }
-        const list = await api.tgListDialogs(100);
+        const list = await api.tgListDialogs(300);
         setDialogs(list);
       }
     } catch {
@@ -200,7 +200,12 @@ export function TelegramPage({
     }
   }, [prefillUrl, onConsumePrefill]);
 
-  const loadMessages = async (dlg: TgDialogItem, offsetId = 0, append = false) => {
+  const loadMessages = async (
+    dlg: TgDialogItem,
+    offsetId = 0,
+    append = false,
+    filterOverride?: string
+  ) => {
     setLoading(true);
     try {
       const res = await api.tgListMessages({
@@ -209,7 +214,7 @@ export function TelegramPage({
         accessHash: dlg.access_hash,
         offsetId,
         limit: 50,
-        mediaFilter,
+        mediaFilter: filterOverride ?? mediaFilter,
         query: "",
       });
       setMessages((prev) => (append ? [...prev, ...res.items] : res.items));
@@ -584,8 +589,9 @@ export function TelegramPage({
                   <select
                     value={mediaFilter}
                     onChange={(e) => {
-                      setMediaFilter(e.target.value);
-                      if (activeDialog) loadMessages(activeDialog, 0, false);
+                      const nextFilter = e.target.value;
+                      setMediaFilter(nextFilter);
+                      if (activeDialog) loadMessages(activeDialog, 0, false, nextFilter);
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-bg border border-border text-xs"
                   >
@@ -1102,6 +1108,19 @@ export function TelegramPage({
                         {t.tg.qrExpires} {qrRemaining}s
                       </div>
                     )}
+                    <button
+                      onClick={async () => {
+                        try {
+                          await api.tgStartQrLogin();
+                        } catch (e) {
+                          onNotify(String(e));
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-xs font-medium cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{t.tg.qrRefresh}</span>
+                    </button>
                   </div>
                 ) : (
                   <button

@@ -6,6 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.2.3] - 2027-01-01
+
+### Fixed
+- **X Video-Only Creators Returning Empty (e.g. `@shuguoai`)** (`x_adapter.rs`, `commands.rs`):
+  - Added automatic **multi-strategy video fallback** in `fetch_x_creator_media`: after querying `/media`, if 0 items or 0 videos are found, automatically probes X's split Video tab (`/media?filter=video` / `UserVideoTimeline`) and full Posts timeline (`/posts` / `/tweets`), deduplicating and sorting newest-first by numeric `u128` tweet ID.
+  - Enabled `videos=true`, `previews=true`, `pinned=true`, `cards=ytdl`, `articles=cover,media`, plus optional `retweets=true` (`/all`) and `quoted=true` toggles; deep search mode now also probes `filter:native_video` when `filter:media` finds no videos.
+  - Fixed `parse_gallery_dl_x_json` to skip synthetic `text:` article blobs, accurately classify `ytdl:` / `video.twimg.com` / `.m3u8` / `.ts` videos without defaulting to `"image"`, and bind `previews=true` video posters on both `num` and `num - 1` for multi-video tweets.
+  - Guarded against inserting 0-item ghost creator rows into history and fixed numeric `u128` cursor comparison in X subscription sync.
+- **Expired X CDN Direct Download Auto-Fallback** (`scheduler.rs`, `XPage.tsx`, `commands.rs`): When a cached X media URL returns HTTP `403`/`404`/`410`, automatically falls back to `yt-dlp` against `https://x.com/{author}/status/{tweetId}` instead of failing the task.
+- **Windows Livestream Recording & Lossless MP4 Remux** (`scheduler.rs`): Streams live recordings into crash-safe MPEG-TS (`.ts`) via `--hls-use-mpegts`, waits cleanly on stop, and automatically remuxes losslessly (`-c copy -movflags +faststart`) into `.mp4` so stopping a stream on Windows never leaves corrupted containers.
+- **Web Streams, Playlists & `both` Mode Fixes** (`web_adapter.rs`, `scheduler.rs`, `WebStreamPage.tsx`):
+  - Filtered YouTube `sb0..sbN` storyboard image sheets (`ext=mhtml`, `vcodec=images`) out of video format lists and sorted tracks cleanly by resolution, FPS, MP4/H.264 compatibility, and bitrate.
+  - Playlist downloads no longer lock every episode to a single video's format ID.
+  - `mode === "both"` now specifies explicit FFmpeg audio encoders (`libmp3lame` / `aac` / `flac` / `pcm_s16le`) and checks exit codes; guarded `--embed-thumbnail` and `--convert-subs` when FFmpeg is absent.
+  - Batch Web URL imports now save with real video titles (`useAutoTitle`) and dynamically update queue task titles.
+- **Telegram MTProto Auto-Connect & Filter Closure Fix** (`commands.rs`, `scheduler.rs`, `TelegramPage.tsx`, `tg_adapter.rs`):
+  - Automatically ensures `tg-engine` MTProto connection before `tg_list_dialogs` (limit raised to 300), `tg_list_messages`, `tg_resolve_links`, `sync_subscription`, and post-restart queued MTProto downloads.
+  - Fixed stale React closure bug when switching Telegram media filters (`all` / `video` / `photo` / `document`).
+  - Expanded Telegram guest parser to match `<source src>` and round video message thumbnails.
+- **Local Vault SQL Filtering, Large Video Playback & Engine Safe Swap** (`db.rs`, `lib.rs`, `engines.rs`, `updater.rs`):
+  - Pushed platform/keyword filters into SQLite `WHERE` before `LIMIT 500` so older archived media is always searchable.
+  - Served `>25 MiB` local non-range requests as `206 Partial Content` (4 MiB initial slice) instead of `416`.
+  - Added Windows-safe atomic `.old` swap + rollback when hot-updating `yt-dlp`, `gallery-dl`, and `ffmpeg`.
+  - Cut unreachable-GitHub auto-update fallback latency from ~24s down to ~6s.
+- **Runtime Cookie Self-Healing & Error Surfacing** (`commands.rs`, `scheduler.rs`, `SubscriptionsPage.tsx`, `QueuePage.tsx`): Automatically re-hydrates `cookies.runtime.txt` from DPAPI if missing before X/Web fetches and downloads; isolated per-subscription failures in **Sync All** and added `.catch` error notifications to all Queue task controls.
+
+### Added
+- **X Lightbox Direct Video / GIF Playback** (`proxy_media.rs`, `lib.rs`, `XPage.tsx`): Stream remote X videos and GIFs directly inside the Lightbox via SSRF-guarded `mvproxy?media=` range forwarding with graceful thumbnail fallback.
+- **X UX Upgrades** (`XPage.tsx`): Added **Include Quotes** checkbox, configurable **Fetch Limit** (`80 / 180 / 500 / 1000`), live per-type media counts (`Video · Image · GIF`), one-click **Reset Filters** banner when cached items are hidden by active filters, and `fxtwitter.com` / `vxtwitter.com` / `fixupx.com` support.
+- **Vault Audio Player & Prune Missing Records** (`VaultPage.tsx`, `db.rs`, `commands.rs`): Added debounced search, in-Lightbox `<audio>` player for `.mp3`/`.m4a`/`.flac`/`.wav`/`.ogg`, and one-click **Prune Missing** cleanup.
+- **Settings, Header & Clipboard Polish** (`App.tsx`, `SettingsPage.tsx`, `TelegramPage.tsx`, `clipboard.rs`): Displayed detected **System Proxy (Auto)** in header, added **Update All Engines** button, **Regenerate QR Code** button in Telegram auth modal, unsaved-settings navigation confirmation, and expanded clipboard detection (`fxtwitter`, `vxtwitter`, `fixupx`, `youtube.com/shorts|live`, `douyin`, `xhslink`, `weibo`, `threads`).
+
+---
+
 ## [v1.2.2] - 2026-12-31
 
 ### Fixed

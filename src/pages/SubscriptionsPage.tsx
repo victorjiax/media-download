@@ -44,15 +44,26 @@ export function SubscriptionsPage({ t, onNotify, onNavigateQueue }: Props) {
   const syncAll = async () => {
     setSyncingId("ALL");
     let total = 0;
+    let okCount = 0;
+    let failCount = 0;
+    let firstErr = "";
     try {
       for (const s of subs) {
-        total += await api.syncSubscription(s.id);
+        try {
+          total += await api.syncSubscription(s.id);
+          okCount += 1;
+        } catch (err) {
+          failCount += 1;
+          if (!firstErr) firstErr = `${s.displayName}: ${String(err)}`;
+        }
       }
       await load();
-      onNotify(`+${total}`);
+      if (failCount === 0) {
+        onNotify(`+${total}`);
+      } else {
+        onNotify(`${okCount}/${subs.length} (+${total}), failed ${failCount}: ${firstErr.slice(0, 80)}`);
+      }
       if (total > 0) onNavigateQueue();
-    } catch (e) {
-      onNotify(String(e));
     } finally {
       setSyncingId(null);
     }

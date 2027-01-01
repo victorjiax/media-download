@@ -271,6 +271,93 @@ pub async fn fetch_thumbnail_cached(
     Ok((bytes, content_type))
 }
 
+const MAX_REMOTE_VIDEO_CHUNK_BYTES: usize = 12 * 1024 * 1024; // 12 MiB per range response
+
+pub struct RemoteMediaSlice {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+}
+
+/// Proxies a remote video/GIF URL (e.g. `video.twimg.com`) with HTTP Range forwarding and SSRF protection
+/// so X Lightbox can play videos smoothly through the configured proxy.
+pub async fn fetch_remote_media_range(
+    url: &str,
+    proxy_url: &str,
+    range_header: Option<&str>,
+) -> Result<RemoteMediaSlice, String> {
+    validate_public_http_url(url)?;
+    let client = build_streaming_http_client(proxy_url)?;
+    let mut req = apply_media_referer(client.get(url), url);
+    if let Some(r) = range_header {
+        req = req.header(reqwest::header::RANGE, r);
+    } else {
+        // Request bounded initial slice so WebView2 gets headers + first chunk quickly
+        req = req.header(reqwest::header::RANGE, "bytes=0-4194303");
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("remote media request failed: {}", e))?;
+
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        return Err(format!("remote media HTTP {}", status));
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("video/mp4")
+        .to_string();
+    let ct_lower = content_type.to_lowercase();
+    if !(ct_lower.starts_with("video/")
+        || ct_lower.starts_with("audio/")
+        || ct_lower.starts_with("image/")
+        || ct_lower.starts_with("application/octet-stream"))
+    {
+        return Err(format!("blocked non-media content-type: {}", content_type));
+    }
+
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let accept_ranges = resp
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_REMOTE_VIDEO_CHUNK_BYTES {
+            return Err("remote media slice exceeds chunk limit".to_string());
+        }
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("remote media read failed: {}", e))?
+        .to_vec();
+    if bytes.len() > MAX_REMOTE_VIDEO_CHUNK_BYTES {
+        return Err("remote media slice exceeds chunk limit".to_string());
+    }
+
+    Ok(RemoteMediaSlice {
+        status,
+        bytes,
+        content_type,
+        content_range,
+        accept_ranges,
+    })
+}
+
 /// Infers MIME type for an archived local Vault media file.
 pub fn guess_local_media_mime(path: &Path) -> &'static str {
     match path
@@ -286,6 +373,7 @@ pub fn guess_local_media_mime(path: &Path) -> &'static str {
         Some("mp4") | Some("m4v") => "video/mp4",
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
+        Some("ts") => "video/mp2t",
         Some("mp3") => "audio/mpeg",
         Some("m4a") => "audio/mp4",
         Some("flac") => "audio/flac",

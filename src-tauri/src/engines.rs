@@ -279,6 +279,29 @@ async fn stream_download_to_file(
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Atomically replaces an engine binary, moving any locked Windows executable aside to `.old` first.
+fn safe_replace_binary(tmp_path: &Path, final_path: &Path, engine_name: &str) -> Result<(), String> {
+    let old_path = final_path.with_extension("old");
+    let _ = fs::remove_file(&old_path);
+    if final_path.exists() {
+        // On Windows, renaming a briefly-locked exe to `.old` often succeeds even when deleting fails
+        if fs::rename(final_path, &old_path).is_err() {
+            let _ = fs::remove_file(final_path);
+        }
+    }
+    fs::rename(tmp_path, final_path).map_err(|e| {
+        if old_path.exists() && !final_path.exists() {
+            let _ = fs::rename(&old_path, final_path);
+        }
+        format!(
+            "Install {} failed (请确认当前没有正在进行的下载或拉取任务): {}",
+            engine_name, e
+        )
+    })?;
+    let _ = fs::remove_file(&old_path);
+    Ok(())
+}
+
 /// Downloads an official engine binary (`yt-dlp`, `gallery-dl`, or `ffmpeg`) into `engines_dir`
 /// with mirror + GitHub proxy fallback, streaming progress, magic-byte validation, and SHA-256 verification.
 pub async fn download_managed_engine(
@@ -347,8 +370,7 @@ pub async fn download_managed_engine(
                 let mut out_file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
                 std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
                 drop(out_file);
-                let _ = fs::remove_file(&final_path);
-                fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+                safe_replace_binary(&tmp_path, &final_path, target_name)?;
                 if target_name == "ffmpeg.exe" {
                     extracted_ffmpeg = true;
                 }
@@ -437,9 +459,7 @@ pub async fn download_managed_engine(
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
                 }
-                let _ = fs::remove_file(&final_path);
-                fs::rename(&tmp_path, &final_path)
-                    .map_err(|e| format!("Install {} failed: {}", engine_name, e))?;
+                safe_replace_binary(&tmp_path, &final_path, engine_name)?;
                 return Ok(sha);
             }
             Err(e) => {

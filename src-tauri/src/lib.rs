@@ -74,12 +74,27 @@ fn serve_local_archived_media(
         }
     }
 
-    // Cap non-range direct read at 25 MiB (sufficient for all high-res images/GIFs)
+    // For large media (>25 MiB) requested without an explicit Range header (e.g. initial WebView2 probe),
+    // serve the first 4 MiB as 206 Partial Content rather than failing with 416.
     if total_len > 25 * 1024 * 1024 {
+        let chunk_len = (4 * 1024 * 1024u64).min(total_len);
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).is_ok() {
+            return tauri::http::Response::builder()
+                .status(206)
+                .header("Content-Type", mime)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Accept-Ranges", "bytes")
+                .header(
+                    "Content-Range",
+                    format!("bytes 0-{}/{}", chunk_len - 1, total_len),
+                )
+                .header("Content-Length", chunk_len.to_string())
+                .body(buf)
+                .unwrap();
+        }
         return tauri::http::Response::builder()
-            .status(416)
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Accept-Ranges", "bytes")
+            .status(500)
             .body(Vec::new())
             .unwrap();
     }
@@ -165,8 +180,9 @@ pub fn run() {
         }))
         .manage(app_state)
         .register_asynchronous_uri_scheme_protocol("mvproxy", |ctx, request, responder| {
-            // 1) `?local=<path>` serves verified SQLite-archived local Vault media (with HTTP Range for video)
-            // 2) `?url=<http(s)>` routes remote X/Web/TG thumbnail requests through proxy + SSRF guard + disk cache
+            // 1) `?local=<path>` serves verified SQLite-archived local Vault media (with HTTP Range for video/audio)
+            // 2) `?media=<http(s)>` streams remote X/Web video/GIF previews via proxy + Range + SSRF guard
+            // 3) `?url=<http(s)>` routes remote X/Web/TG thumbnail requests through proxy + SSRF guard + disk cache
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
             let range_hdr = request
@@ -197,6 +213,48 @@ pub fn run() {
                     }
                     let resp = serve_local_archived_media(&lp, range_hdr.as_deref());
                     responder.respond(resp);
+                    return;
+                }
+
+                let media_url = parsed_uri.as_ref().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "media")
+                        .map(|(_, v)| v.to_string())
+                });
+
+                if let Some(murl) = media_url {
+                    if proxy_media::validate_public_http_url(&murl).is_err() {
+                        let resp = tauri::http::Response::builder()
+                            .status(400)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                        return;
+                    }
+                    let proxy_url = state.current_settings().proxy_url;
+                    match proxy_media::fetch_remote_media_range(&murl, &proxy_url, range_hdr.as_deref()).await {
+                        Ok(slice) => {
+                            let mut builder = tauri::http::Response::builder()
+                                .status(slice.status)
+                                .header("Content-Type", slice.content_type)
+                                .header("Access-Control-Allow-Origin", "*")
+                                .header("Accept-Ranges", slice.accept_ranges.as_deref().unwrap_or("bytes"))
+                                .header("Content-Length", slice.bytes.len().to_string());
+                            if let Some(cr) = slice.content_range {
+                                builder = builder.header("Content-Range", cr);
+                            }
+                            responder.respond(builder.body(slice.bytes).unwrap());
+                        }
+                        Err(_) => {
+                            let resp = tauri::http::Response::builder()
+                                .status(502)
+                                .header("Access-Control-Allow-Origin", "*")
+                                .body(Vec::new())
+                                .unwrap();
+                            responder.respond(resp);
+                        }
+                    }
                     return;
                 }
 
@@ -349,6 +407,7 @@ pub fn run() {
             commands::sync_subscription,
             commands::list_archived_media,
             commands::delete_archived_entry,
+            commands::prune_missing_archived_media,
             commands::trigger_power_action,
             commands::check_app_update,
             commands::download_and_apply_update,

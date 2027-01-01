@@ -47,6 +47,7 @@ interface Props {
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onRefreshBootstrap: () => Promise<void>;
   onEnginesChanged?: () => void;
+  onUnsavedChange?: (dirty: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -66,6 +67,7 @@ export function SettingsPage({
   onSaveSettings,
   onRefreshBootstrap,
   onEnginesChanged,
+  onUnsavedChange,
   onNotify,
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -104,6 +106,11 @@ export function SettingsPage({
     () => JSON.stringify(draft) !== JSON.stringify(settings),
     [draft, settings]
   );
+
+  useEffect(() => {
+    onUnsavedChange?.(hasUnsavedChanges);
+    return () => onUnsavedChange?.(false);
+  }, [hasUnsavedChanges, onUnsavedChange]);
 
   const loadEngines = async () => {
     if (!isTauriRuntime()) return;
@@ -304,6 +311,30 @@ export function SettingsPage({
       onNotify(String(e));
     } finally {
       setInstallingEngine(null);
+    }
+  };
+
+  const handleUpdateAllEngines = async () => {
+    if (!isTauriRuntime() || installingEngine !== null) return;
+    const targets = ["yt-dlp", "gallery-dl", "ffmpeg"];
+    const ok: string[] = [];
+    const failed: string[] = [];
+    for (const name of targets) {
+      setInstallingEngine(name);
+      try {
+        await api.installEngine(name);
+        ok.push(name);
+      } catch (e) {
+        failed.push(`${name}: ${String(e).slice(0, 60)}`);
+      }
+    }
+    setInstallingEngine(null);
+    setEngineProgress(null);
+    await loadEngines();
+    if (failed.length === 0) {
+      onNotify(`${t.settings.updateAllEngines}: ${ok.join(", ")}`);
+    } else {
+      onNotify(`OK (${ok.join(", ") || "0"}) · Failed: ${failed[0]}`);
     }
   };
 
@@ -909,13 +940,29 @@ export function SettingsPage({
             <h3 className="font-semibold text-sm">{t.settings.engineTitle}</h3>
             <p className="text-xs text-muted mt-0.5">{t.settings.engineNote}</p>
           </div>
-          <button
-            onClick={loadEngines}
-            className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-xs cursor-pointer flex items-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{t.settings.refreshEngines}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleUpdateAllEngines}
+              disabled={installingEngine !== null}
+              className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-medium hover:opacity-90 disabled:opacity-50 text-xs cursor-pointer flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {installingEngine
+                  ? engineProgress
+                    ? `${engineProgress.engine} ${engineProgress.percent.toFixed(0)}%`
+                    : `${installingEngine}...`
+                  : t.settings.updateAllEngines}
+              </span>
+            </button>
+            <button
+              onClick={loadEngines}
+              className="px-3 py-1.5 rounded-lg bg-secondary border border-border hover:border-primary text-xs cursor-pointer flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{t.settings.refreshEngines}</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">

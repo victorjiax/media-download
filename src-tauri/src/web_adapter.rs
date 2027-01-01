@@ -213,61 +213,11 @@ pub async fn inspect_web_stream(
         }
     }
 
-    let mut video_formats = Vec::new();
-    let mut audio_formats = Vec::new();
-
-    if let Some(fmts) = val.get("formats").and_then(|v| v.as_array()) {
-        for f in fmts {
-            let fid = f.get("format_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4").to_string();
-            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
-            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
-            let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-            let fps = f.get("fps").and_then(|v| v.as_f64());
-            let abr = f.get("abr").and_then(|v| v.as_f64());
-            let filesize = f
-                .get("filesize")
-                .or_else(|| f.get("filesize_approx"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-
-            if vcodec == "none" && acodec != "none" {
-                let kbps = abr.map(|a| format!("{}kbps", a.round() as i64)).unwrap_or_default();
-                audio_formats.push(WebStreamFormat {
-                    format_id: fid.clone(),
-                    ext: ext.clone(),
-                    resolution: "audio".to_string(),
-                    fps: None,
-                    vcodec,
-                    acodec: acodec.clone(),
-                    abr,
-                    filesize,
-                    kind: "audio_only".to_string(),
-                    label: format!("{} · {} {} ({})", ext.to_uppercase(), acodec, kbps, format_size(filesize)),
-                });
-            } else if vcodec != "none" {
-                let res = if height > 0 { format!("{}p", height) } else { "stream".to_string() };
-                let fps_str = fps.map(|x| format!("{}fps", x.round() as i64)).unwrap_or_default();
-                let kind = if acodec == "none" { "video_only" } else { "muxed" };
-                video_formats.push(WebStreamFormat {
-                    format_id: fid.clone(),
-                    ext: ext.clone(),
-                    resolution: res.clone(),
-                    fps,
-                    vcodec: vcodec.clone(),
-                    acodec,
-                    abr,
-                    filesize,
-                    kind: kind.to_string(),
-                    label: format!("{} {} · {} · {} ({})", res, fps_str, vcodec, ext.to_uppercase(), format_size(filesize)),
-                });
-            }
-        }
-    }
-
-    // Sort highest quality first
-    video_formats.reverse();
-    audio_formats.reverse();
+    let (video_formats, audio_formats) = val
+        .get("formats")
+        .and_then(|v| v.as_array())
+        .map(|fmts| parse_web_formats(fmts))
+        .unwrap_or_default();
 
     let mut subtitles = Vec::new();
     if let Some(subs) = val.get("subtitles").and_then(|v| v.as_object()) {
@@ -304,6 +254,110 @@ pub async fn inspect_web_stream(
     })
 }
 
+/// Parses yt-dlp `formats` JSON array into sorted video and audio tracks, filtering out
+/// non-video storyboard image sheets (`mhtml`, `vcodec="images"`, `sb*`).
+pub fn parse_web_formats(fmts: &[Value]) -> (Vec<WebStreamFormat>, Vec<WebStreamFormat>) {
+    let mut video_scored: Vec<((i64, i64, u8, i64), WebStreamFormat)> = Vec::new();
+    let mut audio_scored: Vec<((i64, u8, i64), WebStreamFormat)> = Vec::new();
+
+    for f in fmts {
+        let fid = f.get("format_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4").to_lowercase();
+        let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+        let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+        let vcodec_lower = vcodec.to_lowercase();
+        let fid_lower = fid.to_lowercase();
+
+        // Skip YouTube/site storyboard thumbnail sheets (`mhtml`, `vcodec="images"`, `sb0..sb3`)
+        if ext == "mhtml"
+            || vcodec_lower == "images"
+            || vcodec_lower.starts_with("image")
+            || (fid_lower.starts_with("sb") && fid_lower[2..].chars().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+
+        let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+        let fps = f.get("fps").and_then(|v| v.as_f64());
+        let abr = f.get("abr").and_then(|v| v.as_f64());
+        let tbr = f.get("tbr").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let filesize = f
+            .get("filesize")
+            .or_else(|| f.get("filesize_approx"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+
+        if vcodec_lower == "none" && acodec.to_lowercase() != "none" {
+            let kbps = abr.map(|a| format!("{}kbps", a.round() as i64)).unwrap_or_default();
+            let codec_rank: u8 = if ext == "m4a" {
+                2
+            } else if ext == "webm" || ext == "opus" {
+                1
+            } else {
+                0
+            };
+            let score = ((abr.unwrap_or(tbr) * 10.0).round() as i64, codec_rank, filesize);
+            audio_scored.push((
+                score,
+                WebStreamFormat {
+                    format_id: fid,
+                    ext: ext.clone(),
+                    resolution: "audio".to_string(),
+                    fps: None,
+                    vcodec,
+                    acodec: acodec.clone(),
+                    abr,
+                    filesize,
+                    kind: "audio_only".to_string(),
+                    label: format!("{} · {} {} ({})", ext.to_uppercase(), acodec, kbps, format_size(filesize)),
+                },
+            ));
+        } else if vcodec_lower != "none" {
+            let res = if height > 0 { format!("{}p", height) } else { "stream".to_string() };
+            let fps_str = fps.map(|x| format!("{}fps", x.round() as i64)).unwrap_or_default();
+            let kind = if acodec.to_lowercase() == "none" { "video_only" } else { "muxed" };
+            let compat_rank: u8 = if ext == "mp4" && vcodec_lower.starts_with("avc") {
+                3
+            } else if ext == "mp4" {
+                2
+            } else if ext == "webm" {
+                1
+            } else {
+                0
+            };
+            let score = (
+                height,
+                fps.unwrap_or(0.0).round() as i64,
+                compat_rank,
+                (tbr * 10.0).round() as i64 + (filesize / 1_000_000),
+            );
+            video_scored.push((
+                score,
+                WebStreamFormat {
+                    format_id: fid,
+                    ext: ext.clone(),
+                    resolution: res.clone(),
+                    fps,
+                    vcodec: vcodec.clone(),
+                    acodec,
+                    abr,
+                    filesize,
+                    kind: kind.to_string(),
+                    label: format!("{} {} · {} · {} ({})", res, fps_str, vcodec, ext.to_uppercase(), format_size(filesize)),
+                },
+            ));
+        }
+    }
+
+    video_scored.sort_by(|a, b| b.0.cmp(&a.0));
+    audio_scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+    (
+        video_scored.into_iter().map(|(_, f)| f).collect(),
+        audio_scored.into_iter().map(|(_, f)| f).collect(),
+    )
+}
+
 fn format_size(bytes: i64) -> String {
     if bytes <= 0 {
         return "~auto".to_string();
@@ -313,5 +367,33 @@ fn format_size(bytes: i64) -> String {
         format!("{:.2} GB", mb / 1024.0)
     } else {
         format!("{:.1} MB", mb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_parse_web_formats_filters_storyboards_and_sorts_quality() {
+        let fmts = vec![
+            json!({"format_id": "sb0", "ext": "mhtml", "vcodec": "images", "acodec": "none", "height": 180}),
+            json!({"format_id": "18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "fps": 30.0}),
+            json!({"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "fps": 60.0}),
+            json!({"format_id": "248", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 1080, "fps": 60.0}),
+            json!({"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0}),
+            json!({"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160.0}),
+        ];
+        let (videos, audios) = parse_web_formats(&fmts);
+        assert_eq!(videos.len(), 3);
+        assert!(!videos.iter().any(|v| v.format_id == "sb0"));
+        // 1080p 60fps MP4 H.264 should rank first over VP9 and 360p
+        assert_eq!(videos[0].format_id, "137");
+        assert_eq!(videos[1].format_id, "248");
+        assert_eq!(videos[2].format_id, "18");
+        // Highest bitrate audio first
+        assert_eq!(audios.len(), 2);
+        assert_eq!(audios[0].format_id, "251");
     }
 }
