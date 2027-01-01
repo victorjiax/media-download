@@ -463,7 +463,45 @@ pub async fn test_proxy(proxy_url: String) -> Result<u128, String> {
 #[tauri::command]
 pub async fn fetch_x_media(state: State<'_, AppState>, req: XFetchRequest) -> Result<XFetchResult, String> {
     ensure_runtime_cookies_hydrated(&state);
-    let settings = state.current_settings();
+    let mut settings = state.current_settings();
+
+    // Auto-extract and persist browser cookies to DPAPI if the user logged in via browser
+    // and fetched directly without clicking "Extract & Save" in Settings first.
+    let has_saved_auth = load_secret_file(&state.paths.secrets_dir, "x_cookies")
+        .as_deref()
+        .map(|raw| inspect_netscape_cookies(raw).has_x_auth_token)
+        .unwrap_or(false);
+    let target_browser = settings.cookie_browser.trim().to_lowercase();
+    if !has_saved_auth
+        && !target_browser.is_empty()
+        && (settings.cookie_mode == "browser" || target_browser == "firefox")
+    {
+        if let Ok((cookie_text, summary)) = extract_and_verify_browser_cookies(
+            &target_browser,
+            &settings,
+            &state.paths.engines_dir,
+            &state.paths.cache_dir,
+        )
+        .await
+        {
+            if save_secret_file(&state.paths.secrets_dir, "x_cookies", &cookie_text).is_ok() {
+                let _ = fs::write(&state.paths.runtime_cookie_path, cookie_text.as_bytes());
+                {
+                    let mut s = state.settings.lock().unwrap();
+                    s.cookie_mode = "file".to_string();
+                    if let Ok(serialized) = serde_json::to_string(&*s) {
+                        let _ = state.db.set_kv("app_settings", &serialized);
+                    }
+                    settings = s.clone();
+                }
+                state.log_line(&format!(
+                    "Auto-captured & encrypted X cookies from {} ({} X cookies, auth_token={})",
+                    target_browser, summary.x_cookie_count, summary.has_x_auth_token
+                ));
+            }
+        }
+    }
+
     state.log_line(&format!("Fetching X creator media: {}", req.input));
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -896,8 +934,9 @@ pub async fn sync_subscription(
                 .strip_prefix("ytdl:")
                 .unwrap_or(&item.media_url)
                 .to_string();
-            let ext = serde_json::from_str::<Value>(&item.metadata_json)
-                .ok()
+            let parsed_meta = serde_json::from_str::<Value>(&item.metadata_json).ok();
+            let ext = parsed_meta
+                .as_ref()
                 .and_then(|m| {
                     m.get("extension")
                         .and_then(|v| v.as_str())
@@ -911,6 +950,11 @@ pub async fn sync_subscription(
                         "mp4".to_string()
                     }
                 });
+            let playlist_item = parsed_meta
+                .as_ref()
+                .and_then(|m| m.get("playlist_item"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0);
             let engine = if is_ytdl_or_hls {
                 "yt-dlp + FFmpeg".to_string()
             } else if item.media_type == "image" {
@@ -919,10 +963,11 @@ pub async fn sync_subscription(
                 "direct · MP4".to_string()
             };
             let tweet_url = format!("https://x.com/{}/status/{}", item.creator_handle, item.tweet_id);
-            let payload = if is_ytdl_or_hls {
+            let mut payload = if is_ytdl_or_hls {
                 json!({
                     "mode": "merge",
                     "useCookies": true,
+                    "embedMetadata": false,
                     "caption": item.title,
                     "publishDate": item.date,
                     "tweetUrl": tweet_url
@@ -936,6 +981,11 @@ pub async fn sync_subscription(
                     "tweetUrl": tweet_url
                 })
             };
+            if let Some(idx) = playlist_item {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("playlistItem".to_string(), json!(idx));
+                }
+            }
             let enq = state
                 .scheduler
                 .enqueue(

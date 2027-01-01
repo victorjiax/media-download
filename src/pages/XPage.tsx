@@ -26,6 +26,7 @@ interface Props {
   settings: AppSettings;
   prefillUrl?: string;
   onConsumePrefill?: () => void;
+  onRefreshBootstrap?: () => Promise<void>;
   onNotify: (msg: string) => void;
   onNavigateQueue: () => void;
 }
@@ -35,6 +36,7 @@ export function XPage({
   settings,
   prefillUrl,
   onConsumePrefill,
+  onRefreshBootstrap,
   onNotify,
   onNavigateQueue,
 }: Props) {
@@ -184,13 +186,15 @@ export function XPage({
   }, [previewItem, filteredMedia]);
 
   const handleFetch = async () => {
-    if (!inputVal.trim()) return;
+    const trimmedInput = inputVal.trim();
+    if (!trimmedInput) return;
+    const isSingleTweet = /\/status(?:es)?\/\d+/i.test(trimmedInput);
     setLoading(true);
     setFailedThumbs(new Set());
     setFailedAvatars(new Set());
     try {
       const res = await api.fetchXMedia({
-        input: inputVal.trim(),
+        input: trimmedInput,
         dateStart: dateStart || undefined,
         dateEnd: dateEnd || undefined,
         includeRetweets,
@@ -198,7 +202,17 @@ export function XPage({
         deepSearchMode: deepSearch,
         maxItems,
       });
+      onRefreshBootstrap?.().catch(() => {});
       setActiveCreator(res.handle);
+      if (isSingleTweet && res.items.length > 0) {
+        setMediaType("all");
+        setDateStart("");
+        setDateEnd("");
+        if (res.items.every((item) => item.archived)) {
+          setSkipArchived(false);
+        }
+        setSelectedIds(new Set(res.items.map((item) => item.id)));
+      }
       await refreshHistoryAndCache(res.handle);
       if (res.warning) {
         onNotify(res.warning);
@@ -336,6 +350,19 @@ export function XPage({
     return item.mediaType === "image" ? "jpg" : "mp4";
   };
 
+  const extractPlaylistItem = (item: XMediaItem): number | undefined => {
+    try {
+      if (item.metadataJson) {
+        const meta = JSON.parse(item.metadataJson);
+        const n = Number(meta?.playlist_item);
+        if (Number.isInteger(n) && n > 0) return n;
+      }
+    } catch {
+      // ignore invalid json
+    }
+    return undefined;
+  };
+
   const enqueueItems = async (itemsToQueue: XMediaItem[]) => {
     if (!itemsToQueue.length) return;
     const reqs: EnqueueTaskRequest[] = itemsToQueue.map((item) => {
@@ -345,6 +372,7 @@ export function XPage({
         ? item.mediaUrl.slice(5)
         : item.mediaUrl;
       const ext = extractExt(item);
+      const playlistItem = extractPlaylistItem(item);
       return {
         platform: "X",
         engine: isYtdlOrHls
@@ -363,6 +391,8 @@ export function XPage({
           ? {
               mode: "merge",
               useCookies: true,
+              embedMetadata: false,
+              ...(playlistItem ? { playlistItem } : {}),
               tweetUrl: `https://x.com/${item.creatorHandle}/status/${item.tweetId}`,
               caption: item.title,
               publishDate: item.date,
@@ -370,6 +400,7 @@ export function XPage({
           : {
               directMedia: true,
               isGif: item.mediaType === "gif",
+              ...(playlistItem ? { playlistItem } : {}),
               tweetUrl: `https://x.com/${item.creatorHandle}/status/${item.tweetId}`,
               caption: item.title,
               publishDate: item.date,
@@ -603,6 +634,7 @@ export function XPage({
                           failedTargets.push(`${line} (${errStr.slice(0, 60)})`);
                         }
                       }
+                      onRefreshBootstrap?.().catch(() => {});
                       setActiveCreator("ALL");
                       await refreshHistoryAndCache("ALL");
                       if (failedTargets.length === 0) {

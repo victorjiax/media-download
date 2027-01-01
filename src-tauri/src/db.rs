@@ -291,9 +291,14 @@ impl Database {
                     "INSERT INTO x_media_cache(id, creator_handle, tweet_id, media_type, date, title, thumb_url, media_url, resolution, duration_sec, size_bytes, metadata_json)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(id) DO UPDATE SET
-                       thumb_url = excluded.thumb_url,
+                       creator_handle = CASE WHEN excluded.creator_handle != '' AND excluded.creator_handle != 'unknown' THEN excluded.creator_handle ELSE x_media_cache.creator_handle END,
+                       media_type = excluded.media_type,
+                       date = CASE WHEN excluded.date != '' THEN excluded.date ELSE x_media_cache.date END,
+                       title = CASE WHEN excluded.title != '' THEN excluded.title ELSE x_media_cache.title END,
+                       thumb_url = CASE WHEN excluded.thumb_url != '' THEN excluded.thumb_url ELSE x_media_cache.thumb_url END,
                        media_url = excluded.media_url,
-                       resolution = excluded.resolution,
+                       resolution = CASE WHEN excluded.resolution != '' THEN excluded.resolution ELSE x_media_cache.resolution END,
+                       duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE x_media_cache.duration_sec END,
                        metadata_json = excluded.metadata_json",
                 )
                 .map_err(|e| e.to_string())?;
@@ -456,6 +461,8 @@ impl Database {
             "INSERT INTO download_tasks(id, platform, engine, title, source_url, output_path, status, progress, speed_bps, size_bytes, downloaded_bytes, error_msg, is_livestream, payload_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               source_url = excluded.source_url,
                status = excluded.status,
                output_path = excluded.output_path,
                progress = excluded.progress,

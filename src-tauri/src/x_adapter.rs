@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -55,7 +55,8 @@ pub fn normalize_x_handle(raw: &str) -> String {
     first.to_string()
 }
 
-/// Detects whether input is a direct single-tweet URL (`https://x.com/<user>/status/<id>`).
+/// Detects whether input is a direct single-tweet URL (`https://x.com/<user>/status/<id>`)
+/// and canonicalizes it by stripping `/video/1`, `/photo/1`, query params, and proxy domains.
 pub fn extract_single_tweet_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     let lower = s.to_lowercase();
@@ -64,30 +65,106 @@ pub fn extract_single_tweet_url(raw: &str) -> Option<String> {
         || lower.contains("fxtwitter.com/")
         || lower.contains("vxtwitter.com/")
         || lower.contains("fixupx.com/"))
-        && lower.contains("/status/")
+        && (lower.contains("/status/") || lower.contains("/statuses/"))
     {
         let clean = s.split(['?', '#']).next().unwrap_or(s);
-        let normalized = clean
+        let with_scheme = if clean.starts_with("http://") || clean.starts_with("https://") {
+            clean.to_string()
+        } else {
+            format!("https://{}", clean)
+        };
+        if let Ok(parsed) = url::Url::parse(&with_scheme) {
+            let segs: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
+            if let Some(pos) = segs
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case("status") || p.eq_ignore_ascii_case("statuses"))
+            {
+                if let Some(tid) = segs.get(pos + 1) {
+                    if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_digit()) {
+                        let user_seg = if pos == 1 && !segs[0].eq_ignore_ascii_case("i") {
+                            segs[0]
+                        } else {
+                            "i"
+                        };
+                        return Some(format!("https://x.com/{}/status/{}", user_seg, tid));
+                    }
+                }
+            }
+        }
+        let normalized = with_scheme
             .replace("fxtwitter.com/", "x.com/")
             .replace("vxtwitter.com/", "x.com/")
             .replace("fixupx.com/", "x.com/");
-        if normalized.starts_with("http://") || normalized.starts_with("https://") {
-            return Some(normalized);
-        }
-        return Some(format!("https://{}", normalized));
+        return Some(normalized);
     }
     None
 }
 
-/// Applies cookie arguments to `gallery-dl` or `yt-dlp`.
-/// Always prefers the saved DPAPI-persisted `cookies.runtime.txt` snapshot when present so
-/// Windows Chrome/Edge SQLite database locks never break fetches after pulling browser cookies.
+/// RAII temporary copy of `cookies.runtime.txt` so `yt-dlp` (which writes back to `--cookies` on exit)
+/// can never race, lock, or corrupt the shared runtime cookie file across concurrent downloads.
+pub struct ScopedCookieCopy {
+    path: Option<PathBuf>,
+}
+
+impl ScopedCookieCopy {
+    pub fn from_runtime(runtime_cookie_path: &Path) -> Self {
+        if !runtime_cookie_path.exists() {
+            return Self { path: None };
+        }
+        let parent = runtime_cookie_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let copy_path = parent.join(format!("yt_cookie_{}.txt", Uuid::new_v4()));
+        if fs::copy(runtime_cookie_path, &copy_path).is_ok() {
+            Self {
+                path: Some(copy_path),
+            }
+        } else {
+            Self { path: None }
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for ScopedCookieCopy {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Applies cookie arguments to `gallery-dl` (read-only: disables `cookies-update` so the shared runtime jar is never mutated).
 pub fn apply_cookie_args(cmd: &mut Command, settings: &AppSettings, runtime_cookie_path: &Path) {
     if runtime_cookie_path.exists() {
+        cmd.arg("--cookies")
+            .arg(runtime_cookie_path)
+            .arg("-o")
+            .arg("cookies-update=false");
+    } else if settings.cookie_mode == "browser" && !settings.cookie_browser.is_empty() {
+        cmd.arg("--cookies-from-browser").arg(&settings.cookie_browser);
+    }
+}
+
+/// Applies cookie arguments to `yt-dlp` using an isolated per-process copy of `cookies.runtime.txt`.
+/// Caller MUST hold the returned `ScopedCookieCopy` alive until the child `yt-dlp` process finishes!
+pub fn apply_ytdlp_cookie_args(
+    cmd: &mut Command,
+    settings: &AppSettings,
+    runtime_cookie_path: &Path,
+) -> ScopedCookieCopy {
+    let scoped = ScopedCookieCopy::from_runtime(runtime_cookie_path);
+    if let Some(copy_path) = scoped.path() {
+        cmd.arg("--cookies").arg(copy_path);
+    } else if runtime_cookie_path.exists() {
         cmd.arg("--cookies").arg(runtime_cookie_path);
     } else if settings.cookie_mode == "browser" && !settings.cookie_browser.is_empty() {
         cmd.arg("--cookies-from-browser").arg(&settings.cookie_browser);
     }
+    scoped
 }
 
 /// Inspects stderr for Chrome/Edge v20 App-Bound Encryption, DB locks, 401/403 auth errors, or rate limits.
@@ -541,8 +618,8 @@ async fn run_gallery_dl_x_query(
     let (handle, display_name, avatar_url, items) = parse_gallery_dl_x_json(
         &parsed_val,
         initial_handle,
-        req.date_start.as_deref(),
-        req.date_end.as_deref(),
+        if is_single_tweet { None } else { req.date_start.as_deref() },
+        if is_single_tweet { None } else { req.date_end.as_deref() },
     );
 
     Ok(GdlRunOutcome {
@@ -553,6 +630,320 @@ async fn run_gallery_dl_x_query(
         stderr,
         success: status.success(),
     })
+}
+
+/// Parses `yt-dlp -J` JSON output for a single tweet (both single-video and multi-video tweet playlists)
+/// into `XMediaItem` records so single-tweet video URLs work even when `gallery-dl` misses or lacks cookies.
+pub fn parse_ytdlp_single_tweet_json(
+    val: &Value,
+    tweet_url: &str,
+    initial_handle: &str,
+) -> (String, String, Vec<XMediaItem>) {
+    let mut handle = initial_handle.to_string();
+    let mut display_name = handle.clone();
+    let mut items = Vec::new();
+
+    let entries: Vec<&Value> = if val.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
+        val.get("entries")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().collect())
+            .unwrap_or_default()
+    } else {
+        vec![val]
+    };
+
+    let fallback_tid = tweet_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+
+    let parent_uploader_id = val
+        .get("uploader_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+    let parent_uploader = val
+        .get("uploader")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_multi = entries.len() > 1;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let u_id = entry
+            .get("uploader_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| parent_uploader_id.clone());
+        if (handle.is_empty() || handle == "unknown") && u_id.is_some() {
+            handle = u_id.unwrap();
+        }
+        let u_nick = entry
+            .get("uploader")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| parent_uploader.clone());
+        if (display_name.is_empty() || display_name == handle || display_name == "unknown") && u_nick.is_some() {
+            display_name = u_nick.unwrap();
+        }
+
+        let tid = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.split('-').next().unwrap_or(s).to_string())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| fallback_tid.clone());
+        let safe_tid = if tid.is_empty() {
+            format!("yt{}", idx + 1)
+        } else {
+            tid
+        };
+
+        // Prefer highest-bitrate direct progressive MP4 (video+audio muxed) for fast direct download + Lightbox preview;
+        // otherwise delegate directly to `ytdl:<tweet_url>` so yt-dlp + FFmpeg merges HLS/DASH cleanly.
+        let mut best_mp4: Option<(i64, String, i64, i64)> = None;
+        if let Some(fmts) = entry.get("formats").and_then(|v| v.as_array()) {
+            for f in fmts {
+                let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("");
+                let proto = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+                let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+                let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+                let furl = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if ext.eq_ignore_ascii_case("mp4")
+                    && (proto.is_empty() || proto == "https" || proto == "http")
+                    && vcodec != "none"
+                    && acodec != "none"
+                    && furl.starts_with("http")
+                    && !furl.contains(".m3u8")
+                {
+                    let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let w = f.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let tbr = f.get("tbr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+                    let score = h * 100_000 + tbr;
+                    if best_mp4.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                        best_mp4 = Some((score, furl.to_string(), w, h));
+                    }
+                }
+            }
+        }
+
+        let (media_url, width, height) = if let Some((_, mp4_url, w, h)) = best_mp4 {
+            (mp4_url, w, h)
+        } else {
+            let w = entry.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+            let h = entry.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            (format!("ytdl:{}", tweet_url), w, h)
+        };
+
+        let resolution = if width > 0 && height > 0 {
+            format!("{}×{}", width, height)
+        } else {
+            String::new()
+        };
+        let duration_sec = entry
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|f| f.round() as i64)
+            .unwrap_or(0);
+        let raw_date = entry
+            .get("upload_date")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let date = if raw_date.len() == 8 && raw_date.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{}-{}-{}", &raw_date[0..4], &raw_date[4..6], &raw_date[6..8])
+        } else {
+            String::new()
+        };
+        let title = entry
+            .get("description")
+            .or_else(|| entry.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let thumb_url = entry
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let meta_obj = serde_json::json!({
+            "extension": "mp4",
+            "source": "yt-dlp",
+            "playlistItem": if is_multi { Some(idx + 1) } else { None },
+            "tweetUrl": tweet_url,
+        });
+
+        items.push(XMediaItem {
+            id: format!("{}_{}", safe_tid, idx + 1),
+            creator_handle: handle.clone(),
+            tweet_id: safe_tid,
+            media_type: "video".to_string(),
+            date,
+            title,
+            thumb_url,
+            media_url,
+            resolution,
+            duration_sec,
+            size_bytes: 0,
+            archived: false,
+            metadata_json: meta_obj.to_string(),
+        });
+    }
+
+    for it in &mut items {
+        if it.creator_handle.is_empty() || it.creator_handle == "unknown" {
+            it.creator_handle = handle.clone();
+        }
+    }
+
+    (handle, display_name, items)
+}
+
+async fn run_ytdlp_single_tweet_once(
+    ytdlp: &Path,
+    tweet_url: &str,
+    settings: &AppSettings,
+    runtime_cookie_path: &Path,
+    use_cookies: bool,
+    cancel_watch: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(Value, String), String> {
+    if *cancel_watch.borrow() {
+        return Err("Fetch canceled by user".to_string());
+    }
+    let mut cmd = Command::new(ytdlp);
+    cmd.arg("-J")
+        .arg("--no-warnings")
+        .arg("--skip-download")
+        .arg("--referer")
+        .arg("https://x.com/");
+    let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
+    if !eff_proxy.is_empty() {
+        cmd.arg("--proxy").arg(&eff_proxy);
+    }
+    let _cookie_guard = if use_cookies {
+        Some(apply_ytdlp_cookie_args(&mut cmd, settings, runtime_cookie_path))
+    } else {
+        None
+    };
+    cmd.arg(tweet_url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch yt-dlp: {}", e))?;
+    let mut stdout_pipe = child.stdout.take().ok_or("yt-dlp stdout missing")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("yt-dlp stderr missing")?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
+        buf
+    });
+
+    let status = tokio::select! {
+        _ = cancel_watch.changed() => {
+            if *cancel_watch.borrow() {
+                let _ = child.kill().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err("Fetch canceled by user".to_string());
+            }
+            child.wait().await.map_err(|e| format!("yt-dlp process failed: {}", e))?
+        }
+        res = child.wait() => {
+            res.map_err(|e| format!("yt-dlp process failed: {}", e))?
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+
+    if !status.success() {
+        return Err(stderr);
+    }
+    let val: Value = serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| format!("Parse yt-dlp single tweet JSON failed: {}", e))?;
+    Ok((val, stderr))
+}
+
+async fn fetch_single_tweet_via_ytdlp(
+    tweet_url: &str,
+    initial_handle: &str,
+    settings: &AppSettings,
+    engines_dir: &Path,
+    runtime_cookie_path: &Path,
+    cancel_watch: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(String, String, Vec<XMediaItem>), String> {
+    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, engines_dir)
+        .ok_or_else(|| "yt-dlp not installed".to_string())?;
+
+    let has_cookies = runtime_cookie_path.exists()
+        || (settings.cookie_mode == "browser" && !settings.cookie_browser.is_empty());
+
+    // Try with cookies first if present; if that fails (e.g. stale cookies on a public tweet),
+    // automatically retry anonymously via yt-dlp's Twitter syndication fallback!
+    let val = if has_cookies {
+        match run_ytdlp_single_tweet_once(
+            &ytdlp,
+            tweet_url,
+            settings,
+            runtime_cookie_path,
+            true,
+            cancel_watch,
+        )
+        .await
+        {
+            Ok((v, _)) => v,
+            Err(e) if e.contains("canceled") => return Err(e),
+            Err(err_with_cookie) => {
+                match run_ytdlp_single_tweet_once(
+                    &ytdlp,
+                    tweet_url,
+                    settings,
+                    runtime_cookie_path,
+                    false,
+                    cancel_watch,
+                )
+                .await
+                {
+                    Ok((v, _)) => v,
+                    Err(_) => return Err(err_with_cookie),
+                }
+            }
+        }
+    } else {
+        run_ytdlp_single_tweet_once(
+            &ytdlp,
+            tweet_url,
+            settings,
+            runtime_cookie_path,
+            false,
+            cancel_watch,
+        )
+        .await?
+        .0
+    };
+
+    Ok(parse_ytdlp_single_tweet_json(&val, tweet_url, initial_handle))
 }
 
 /// Merges X media items from multiple endpoints (e.g. `/media` + `/media?filter=video` + `/posts`),
@@ -598,7 +989,8 @@ pub fn merge_x_media_items(primary: Vec<XMediaItem>, extra: Vec<XMediaItem>) -> 
 
 /// Fetches a creator's media metadata index (or a single tweet if a `/status/` URL is provided)
 /// via `gallery-dl --dump-json` with automatic multi-strategy fallback for video-only accounts
-/// (X's split `UserVideoTimeline` `/media?filter=video` and `UserOriginalsTimeline` `/posts`).
+/// (X's split `UserVideoTimeline` `/media?filter=video` and `UserOriginalsTimeline` `/posts`)
+/// and automatic `yt-dlp` fallback for single-tweet videos.
 pub async fn fetch_x_creator_media(
     req: &XFetchRequest,
     settings: &AppSettings,
@@ -608,15 +1000,17 @@ pub async fn fetch_x_creator_media(
 ) -> Result<XFetchResult, String> {
     let single_tweet_url = extract_single_tweet_url(&req.input);
     let initial_handle = normalize_x_handle(&req.input);
-    if initial_handle.is_empty() {
+    if initial_handle.is_empty() && single_tweet_url.is_none() {
         return Err("Please enter a valid X username, profile URL, or tweet URL".to_string());
     }
 
-    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir)
-        .ok_or_else(|| {
+    let gdl_opt = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir);
+    if gdl_opt.is_none() && single_tweet_url.is_none() {
+        return Err(
             "gallery-dl is not installed yet. Open Settings -> Engine Manager to install it with one click."
-                .to_string()
-        })?;
+                .to_string(),
+        );
+    }
 
     // Bridge optional oneshot cancellation into a multi-pass watch channel
     let (cancel_tx, mut cancel_watch) = tokio::sync::watch::channel(false);
@@ -627,8 +1021,12 @@ pub async fn fetch_x_creator_media(
         });
     }
 
-    let mut handle = initial_handle.clone();
-    let mut display_name = initial_handle.clone();
+    let mut handle = if initial_handle.is_empty() {
+        "unknown".to_string()
+    } else {
+        initial_handle.clone()
+    };
+    let mut display_name = handle.clone();
     let mut avatar_url = String::new();
     let mut items: Vec<XMediaItem>;
     let mut last_stderr: String;
@@ -653,22 +1051,86 @@ pub async fn fetch_x_creator_media(
     };
 
     if let Some(ref tweet_url) = single_tweet_url {
-        let out = run_gallery_dl_x_query(
-            &gdl,
-            tweet_url,
-            &initial_handle,
-            req,
-            settings,
-            runtime_cookie_path,
-            true,
-            &mut cancel_watch,
-        )
-        .await?;
-        absorb_profile(&out, &mut handle, &mut display_name, &mut avatar_url);
-        any_success = out.success;
-        last_stderr = out.stderr;
-        items = out.items;
+        let mut gdl_err: Option<String> = None;
+        if let Some(ref gdl) = gdl_opt {
+            match run_gallery_dl_x_query(
+                gdl,
+                tweet_url,
+                &handle,
+                req,
+                settings,
+                runtime_cookie_path,
+                true,
+                &mut cancel_watch,
+            )
+            .await
+            {
+                Ok(out) => {
+                    absorb_profile(&out, &mut handle, &mut display_name, &mut avatar_url);
+                    any_success = out.success;
+                    last_stderr = out.stderr;
+                    items = out.items;
+                }
+                Err(e) if e.contains("canceled") => return Err(e),
+                Err(e) => {
+                    gdl_err = Some(e.clone());
+                    last_stderr = e;
+                    items = Vec::new();
+                }
+            }
+        } else {
+            last_stderr = String::new();
+            items = Vec::new();
+        }
+
+        // Single-tweet video fallback via yt-dlp whenever gallery-dl failed, returned empty,
+        // or found no videos (handles syndication/public videos, embedded cards, and rotated GraphQL IDs).
+        let has_video = items.iter().any(|i| i.media_type != "image");
+        if items.is_empty() || !has_video {
+            match fetch_single_tweet_via_ytdlp(
+                tweet_url,
+                &handle,
+                settings,
+                engines_dir,
+                runtime_cookie_path,
+                &mut cancel_watch,
+            )
+            .await
+            {
+                Ok((yt_handle, yt_nick, yt_items)) => {
+                    if (handle.is_empty() || handle == "unknown") && !yt_handle.is_empty() && yt_handle != "unknown" {
+                        handle = yt_handle;
+                    }
+                    if (display_name.is_empty() || display_name == handle || display_name == "unknown")
+                        && !yt_nick.is_empty()
+                        && yt_nick != "unknown"
+                    {
+                        display_name = yt_nick;
+                    }
+                    if !yt_items.is_empty() {
+                        any_success = true;
+                        items = merge_x_media_items(items, yt_items);
+                    }
+                }
+                Err(e) if e.contains("canceled") => return Err(e),
+                Err(yt_err) => {
+                    if items.is_empty() {
+                        if let Some(orig) = gdl_err {
+                            return Err(orig);
+                        }
+                        if last_stderr.trim().is_empty() {
+                            last_stderr = yt_err;
+                        }
+                    }
+                }
+            }
+        } else if let Some(orig) = gdl_err {
+            if items.is_empty() {
+                return Err(orig);
+            }
+        }
     } else if req.deep_search_mode {
+        let gdl = gdl_opt.unwrap();
         let mut date_clause = String::new();
         if let Some(s) = &req.date_start {
             if !s.is_empty() {
@@ -722,6 +1184,7 @@ pub async fn fetch_x_creator_media(
             }
         }
     } else {
+        let gdl = gdl_opt.unwrap();
         // Standard profile fetch:
         // - With retweets: `/all` (UserTweetsAndReplies, fallback `/tweets` for older gallery-dl)
         // - Without retweets: `/media` first, then automatically probe `/media?filter=video`
@@ -884,6 +1347,156 @@ pub async fn fetch_x_creator_media(
     })
 }
 
+/// Reads Firefox `cookies.sqlite` TOGETHER with `cookies.sqlite-wal` and `cookies.sqlite-shm`
+/// by copying all three files into a temp directory and opening with `rusqlite`.
+/// Unlike `gallery-dl` (`immutable=1`) and `yt-dlp` (which omits `-wal`), this immediately sees
+/// brand-new `auth_token` cookies even 1 second after signing in while Firefox is still open!
+pub fn extract_firefox_cookies_from_db(db_path: &Path, work_dir: &Path) -> Result<(String, XCookieSummary), String> {
+    let tmp_dir = work_dir.join(format!("ff_wal_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let dst_db = tmp_dir.join("cookies.sqlite");
+    fs::copy(db_path, &dst_db).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("copy firefox cookies.sqlite failed: {}", e)
+    })?;
+    // Copy WAL + SHM sidecars if present so uncommitted Firefox login cookies are replayed!
+    for suffix in ["-wal", "-shm"] {
+        let mut src_os = db_path.as_os_str().to_os_string();
+        src_os.push(suffix);
+        let src_sidecar = PathBuf::from(src_os);
+        if src_sidecar.exists() {
+            let mut dst_os = dst_db.as_os_str().to_os_string();
+            dst_os.push(suffix);
+            let _ = fs::copy(&src_sidecar, PathBuf::from(dst_os));
+        }
+    }
+
+    let res = (|| -> Result<(String, XCookieSummary), String> {
+        let conn = rusqlite::Connection::open(&dst_db)
+            .map_err(|e| format!("open copied firefox db failed: {}", e))?;
+        let mut stmt = conn
+            .prepare("SELECT host, path, isSecure, expiry, name, value, isHttpOnly FROM moz_cookies")
+            .map_err(|e| format!("query moz_cookies failed: {}", e))?;
+
+        let mut out = String::from("# Netscape HTTP Cookie File\n");
+        let rows = stmt
+            .query_map([], |r| {
+                let host: String = r.get(0)?;
+                let path: String = r.get(1)?;
+                let is_secure: i64 = r.get(2)?;
+                let expiry: i64 = r.get(3)?;
+                let name: String = r.get(4)?;
+                let value: String = r.get(5)?;
+                let is_httponly: i64 = r.get(6)?;
+                Ok((host, path, is_secure, expiry, name, value, is_httponly))
+            })
+            .map_err(|e| format!("iterate moz_cookies failed: {}", e))?;
+
+        for row in rows.flatten() {
+            let (host, path, is_secure, expiry_raw, name, value, is_httponly) = row;
+            if host.is_empty() || name.is_empty() {
+                continue;
+            }
+            // Sanitize tabs/newlines so malformed values cannot break Netscape format
+            let clean_val = value.replace(['\t', '\r', '\n'], "");
+            let include_subdomains = if host.starts_with('.') { "TRUE" } else { "FALSE" };
+            let secure_flag = if is_secure != 0 { "TRUE" } else { "FALSE" };
+            let expiry = if expiry_raw > 10_000_000_000 {
+                expiry_raw / 1000
+            } else {
+                expiry_raw.max(0)
+            };
+            let domain_col = if is_httponly != 0 {
+                format!("#HttpOnly_{}", host)
+            } else {
+                host
+            };
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                domain_col,
+                include_subdomains,
+                if path.is_empty() { "/" } else { &path },
+                secure_flag,
+                expiry,
+                name,
+                clean_val
+            ));
+        }
+
+        let summary = inspect_netscape_cookies(&out);
+        Ok((out, summary))
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+fn find_firefox_cookie_dbs() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            roots.push(PathBuf::from(appdata).join("Mozilla").join("Firefox").join("Profiles"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Library/Application Support/Firefox/Profiles"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".mozilla/firefox"));
+            roots.push(home.join("snap/firefox/common/.mozilla/firefox"));
+        }
+    }
+
+    let mut dbs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("cookies.sqlite");
+            if candidate.is_file() {
+                // Sort by the newest mtime of either cookies.sqlite OR cookies.sqlite-wal!
+                let mut mtime = fs::metadata(&candidate)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                let wal = entry.path().join("cookies.sqlite-wal");
+                if let Ok(wm) = fs::metadata(&wal).and_then(|m| m.modified()) {
+                    if wm > mtime {
+                        mtime = wm;
+                    }
+                }
+                dbs.push((mtime, candidate));
+            }
+        }
+    }
+    dbs.sort_by(|a, b| b.0.cmp(&a.0));
+    dbs.into_iter().map(|(_, p)| p).collect()
+}
+
+fn extract_firefox_cookies_native(cache_dir: &Path) -> Option<(String, XCookieSummary)> {
+    let dbs = find_firefox_cookie_dbs();
+    let mut best: Option<(String, XCookieSummary)> = None;
+    for db in dbs {
+        if let Ok((txt, summary)) = extract_firefox_cookies_from_db(&db, cache_dir) {
+            if summary.has_x_auth_token {
+                return Some((txt, summary));
+            }
+            if best
+                .as_ref()
+                .map(|(_, bs)| summary.total_cookies > bs.total_cookies)
+                .unwrap_or(summary.total_cookies > 0)
+            {
+                best = Some((txt, summary));
+            }
+        }
+    }
+    best
+}
+
 /// Extracts cookies from the specified local browser (`firefox` / `chrome` / `edge`) into Netscape format,
 /// verifies that an active X session (`auth_token`) is genuinely present, and returns the normalized
 /// cookie text so the caller can encrypt and persist it via DPAPI.
@@ -893,74 +1506,55 @@ pub async fn extract_and_verify_browser_cookies(
     engines_dir: &Path,
     cache_dir: &Path,
 ) -> Result<(String, XCookieSummary), String> {
-    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir);
-    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, engines_dir);
-    if gdl.is_none() && ytdlp.is_none() {
-        return Err("请先在「设置 → 引擎管理器」一键安装 gallery-dl 或 yt-dlp 后再拉取浏览器 Cookie。".to_string());
-    }
-
     let _ = fs::create_dir_all(cache_dir);
-    let tmp_path = cache_dir.join(format!("browser_cookie_export_{}.txt", Uuid::new_v4()));
     let mut combined_stderr = String::new();
     let mut best_text = String::new();
     let mut best_summary = XCookieSummary::default();
 
-    // Attempt 1: gallery-dl --cookies-from-browser <browser> --cookies-export <tmp_path>
-    if let Some(ref gdl_bin) = gdl {
-        let mut cmd = Command::new(gdl_bin);
-        cmd.arg("--dump-json")
-            .arg("--range")
-            .arg("1-1")
-            .arg("--cookies-from-browser")
-            .arg(browser)
-            .arg("--cookies-export")
-            .arg(&tmp_path);
-        let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
-        if !eff_proxy.is_empty() {
-            cmd.arg("--proxy").arg(&eff_proxy);
-        }
-        cmd.arg("https://x.com/X/media");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-
-        if let Ok(out) = cmd.output().await {
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            if !err_s.trim().is_empty() {
-                combined_stderr.push_str(&err_s);
-                combined_stderr.push('\n');
+    // Attempt 0 (Firefox Native Live WAL Reader):
+    // Reads `cookies.sqlite` + `cookies.sqlite-wal` + `-shm` directly in pure Rust across all profiles.
+    // Instant, zero network, works even while Firefox is open right after logging in!
+    if browser == "firefox" {
+        if let Some((txt, summary)) = extract_firefox_cookies_native(cache_dir) {
+            if summary.has_x_auth_token {
+                return Ok((normalize_netscape_cookies(&txt), summary));
             }
-            if let Ok(raw) = fs::read_to_string(&tmp_path) {
-                let summary = inspect_netscape_cookies(&raw);
-                if summary.has_x_auth_token || summary.total_cookies > best_summary.total_cookies {
-                    best_text = raw;
-                    best_summary = summary;
-                }
-            }
+            best_text = txt;
+            best_summary = summary;
         }
     }
 
-    // Attempt 2 (fallback): yt-dlp --cookies-from-browser <browser> --cookies <tmp_path>
-    // Useful when gallery-dl is missing or failed to export the full browser jar.
-    if !best_summary.has_x_auth_token {
-        if let Some(ref yt_bin) = ytdlp {
-            let _ = fs::remove_file(&tmp_path);
-            let mut cmd = Command::new(yt_bin);
-            cmd.arg("--skip-download")
-                .arg("--no-warnings")
-                .arg("--ignore-errors")
-                .arg("--cookies-from-browser")
-                .arg(browser)
-                .arg("--cookies")
-                .arg(&tmp_path);
-            let eff_proxy = resolve_effective_proxy(&settings.proxy_url);
-            if !eff_proxy.is_empty() {
-                cmd.arg("--proxy").arg(&eff_proxy);
-            }
-            cmd.arg("https://x.com/X");
-            #[cfg(windows)]
-            cmd.creation_flags(0x08000000);
+    let gdl = resolve_engine_path("gallery-dl", &settings.custom_gallerydl_path, engines_dir);
+    let ytdlp = resolve_engine_path("yt-dlp", &settings.custom_ytdlp_path, engines_dir);
+    if gdl.is_none() && ytdlp.is_none() {
+        if best_summary.total_cookies > 0 {
+            return Err(format!(
+                "已读取 {} 浏览器 Cookie（共 {} 条），但未检测到有效的 X 登录凭证 (auth_token)。请先在该浏览器打开并登录 x.com。",
+                browser, best_summary.total_cookies
+            ));
+        }
+        return Err("请先在「设置 → 引擎管理器」一键安装 gallery-dl 或 yt-dlp 后再拉取浏览器 Cookie。".to_string());
+    }
 
-            if let Ok(out) = cmd.output().await {
+    let tmp_path = cache_dir.join(format!("browser_cookie_export_{}.txt", Uuid::new_v4()));
+
+    // Attempt 1: gallery-dl --simulate --cookies-from-browser <browser> --cookies-export <tmp_path> http://0/file.jpg
+    // NOTE: Must use `--simulate` (SimulationJob -> DownloadJob::handle_finalize -> cookies_store),
+    // NOT `--dump-json` (DataJob NEVER calls cookies_store!). `http://0/file.jpg` triggers DirectlinkExtractor
+    // with zero network requests and exports the complete browser cookie jar!
+    if let Some(ref gdl_bin) = gdl {
+        let mut cmd = Command::new(gdl_bin);
+        cmd.arg("--simulate")
+            .arg("--cookies-from-browser")
+            .arg(browser)
+            .arg("--cookies-export")
+            .arg(&tmp_path)
+            .arg("http://0/file.jpg");
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        if let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await {
+            if let Ok(out) = out {
                 let err_s = String::from_utf8_lossy(&out.stderr);
                 if !err_s.trim().is_empty() {
                     combined_stderr.push_str(&err_s);
@@ -971,6 +1565,42 @@ pub async fn extract_and_verify_browser_cookies(
                     if summary.has_x_auth_token || summary.total_cookies > best_summary.total_cookies {
                         best_text = raw;
                         best_summary = summary;
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt 2 (fallback): yt-dlp --skip-download --ignore-errors --cookies-from-browser <browser> --cookies <tmp_path> http://0/
+    // `YoutubeDL.close()` always calls `self.cookiejar.save()` on exit, writing all extracted browser cookies to `tmp_path`.
+    if !best_summary.has_x_auth_token {
+        if let Some(ref yt_bin) = ytdlp {
+            let _ = fs::remove_file(&tmp_path);
+            let mut cmd = Command::new(yt_bin);
+            cmd.arg("--skip-download")
+                .arg("--no-warnings")
+                .arg("--ignore-errors")
+                .arg("--cookies-from-browser")
+                .arg(browser)
+                .arg("--cookies")
+                .arg(&tmp_path)
+                .arg("http://0/");
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+
+            if let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await {
+                if let Ok(out) = out {
+                    let err_s = String::from_utf8_lossy(&out.stderr);
+                    if !err_s.trim().is_empty() {
+                        combined_stderr.push_str(&err_s);
+                        combined_stderr.push('\n');
+                    }
+                    if let Ok(raw) = fs::read_to_string(&tmp_path) {
+                        let summary = inspect_netscape_cookies(&raw);
+                        if summary.has_x_auth_token || summary.total_cookies > best_summary.total_cookies {
+                            best_text = raw;
+                            best_summary = summary;
+                        }
                     }
                 }
             }
@@ -1026,10 +1656,98 @@ mod tests {
             extract_single_tweet_url("https://x.com/NASA/status/1991021?s=20").as_deref(),
             Some("https://x.com/NASA/status/1991021")
         );
+        assert_eq!(
+            extract_single_tweet_url("https://x.com/NASA/status/1991021/video/1?t=abc").as_deref(),
+            Some("https://x.com/NASA/status/1991021")
+        );
+        assert_eq!(
+            extract_single_tweet_url("https://fxtwitter.com/i/web/status/1991021/photo/2").as_deref(),
+            Some("https://x.com/i/status/1991021")
+        );
         assert!(extract_single_tweet_url("https://x.com/NASA").is_none());
         assert!(extract_single_tweet_url("@NASA").is_none());
         assert_eq!(normalize_x_handle("https://x.com/NASA/status/1991021?s=20"), "NASA");
         assert_eq!(normalize_x_handle("@SpaceX"), "SpaceX");
+    }
+
+    #[test]
+    fn test_parse_ytdlp_single_tweet_json_single_and_playlist() {
+        let single = json!({
+            "id": "1991021",
+            "uploader_id": "@shuguoai",
+            "uploader": "Shuguo AI",
+            "upload_date": "20261230",
+            "description": "Demo single tweet video\nline 2",
+            "thumbnail": "https://pbs.twimg.com/thumb.jpg",
+            "duration": 18.4,
+            "formats": [
+                {"format_id": "hls-1", "ext": "mp4", "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "tbr": 2000.0, "url": "https://video.twimg.com/pl.m3u8"},
+                {"format_id": "http-720", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720, "tbr": 1500.0, "url": "https://video.twimg.com/v720.mp4"}
+            ]
+        });
+        let (h, dn, items) = parse_ytdlp_single_tweet_json(&single, "https://x.com/shuguoai/status/1991021", "unknown");
+        assert_eq!(h, "shuguoai");
+        assert_eq!(dn, "Shuguo AI");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_type, "video");
+        assert_eq!(items[0].media_url, "https://video.twimg.com/v720.mp4");
+        assert_eq!(items[0].date, "2026-12-30");
+        assert_eq!(items[0].resolution, "1280×720");
+
+        let multi = json!({
+            "_type": "playlist",
+            "uploader_id": "NASA",
+            "uploader": "NASA",
+            "entries": [
+                {"id": "555-1", "title": "Clip 1", "upload_date": "20261231", "formats": []},
+                {"id": "555-2", "title": "Clip 2", "upload_date": "20261231", "formats": []}
+            ]
+        });
+        let (h2, _, items2) = parse_ytdlp_single_tweet_json(&multi, "https://x.com/NASA/status/555", "NASA");
+        assert_eq!(h2, "NASA");
+        assert_eq!(items2.len(), 2);
+        assert_eq!(items2[0].media_url, "ytdl:https://x.com/NASA/status/555");
+        assert!(items2[1].metadata_json.contains("\"playlistItem\":2"));
+    }
+
+    #[test]
+    fn test_firefox_native_wal_cookie_extraction_and_scoped_copy() {
+        let tmp = std::env::temp_dir().join(format!("md_ff_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("cookies.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE moz_cookies (
+                   host TEXT, path TEXT, isSecure INTEGER, expiry INTEGER,
+                   name TEXT, value TEXT, isHttpOnly INTEGER
+                 );
+                 INSERT INTO moz_cookies VALUES ('.x.com', '/', 1, 2147483647, 'auth_token', 'live_wal_secret', 1);
+                 INSERT INTO moz_cookies VALUES ('.x.com', '/', 1, 2147483647, 'ct0', 'live_csrf_tok', 0);",
+            )
+            .unwrap();
+            // Keep connection open while reading to prove live WAL extraction works while Firefox is running!
+            let (text, summary) = extract_firefox_cookies_from_db(&db_path, &tmp).unwrap();
+            assert!(summary.has_x_auth_token);
+            assert!(summary.has_x_ct0);
+            assert!(text.contains("#HttpOnly_.x.com\tTRUE\t/\tTRUE\t2147483647\tauth_token\tlive_wal_secret"));
+            assert!(text.contains(".x.com\tTRUE\t/\tTRUE\t2147483647\tct0\tlive_csrf_tok"));
+
+            // Also verify ScopedCookieCopy isolates & auto-cleans temp copy
+            let master = tmp.join("cookies.runtime.txt");
+            fs::write(&master, &text).unwrap();
+            let copy_p;
+            {
+                let guard = ScopedCookieCopy::from_runtime(&master);
+                copy_p = guard.path().unwrap().to_path_buf();
+                assert!(copy_p.exists());
+                assert_ne!(copy_p, master);
+            }
+            assert!(!copy_p.exists());
+            assert!(master.exists());
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

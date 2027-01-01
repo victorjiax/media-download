@@ -211,7 +211,7 @@ export const zh = {
   },
   settings: {
     cookieTitle: "X / 网页登录与 Cookie 认证",
-    cookieAbeNote: "点击「拉取并保存 Cookie」后，软件会自动校验 X 登录态（auth_token）并经 Windows DPAPI 加密持久化保存，后续抓图无需浏览器常驻或解锁。提示：Chrome/Edge 127+ 若因 v20 加密锁无法直读，请改用 Firefox 或「导入 cookies.txt」/「Token 快捷粘贴」。",
+    cookieAbeNote: "点击「一键拉取并保存 Cookie」后，软件会自动校验 X 登录态（auth_token）并经 Windows DPAPI 加密持久化保存，重启依然有效。Firefox 支持登录后无需关闭浏览器实时提取；Chrome/Edge 127+ 若因 v20 加密锁或文件占用无法直读，请先关闭浏览器重试，或使用「导入 cookies.txt」/「Token 快捷粘贴」。",
     cookieTabBrowser: "浏览器一键拉取",
     cookieTabFile: "导入 cookies.txt",
     cookieTabToken: "Token 快捷粘贴",

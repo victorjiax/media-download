@@ -1,7 +1,7 @@
 use crate::config::AppSettings;
 use crate::engines::resolve_engine_path;
 use crate::proxy_media::resolve_effective_proxy;
-use crate::x_adapter::{apply_cookie_args, diagnose_cookie_stderr};
+use crate::x_adapter::{apply_ytdlp_cookie_args, diagnose_cookie_stderr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -64,6 +64,77 @@ pub struct WebInspectRequest {
     pub custom_headers: Option<HashMap<String, String>>,
 }
 
+/// Unwraps single-entry playlist JSON responses (e.g. X/Twitter single-video tweets or
+/// TikTok/Bilibili single posts returned by `yt-dlp -J`) so callers can inspect the entry's
+/// `formats`, `thumbnail`, `duration`, and `title` directly instead of seeing empty formats.
+pub fn unwrap_single_playlist_entry(mut val: Value) -> Value {
+    let is_single_entry_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
+        && val
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() == 1)
+            .unwrap_or(false)
+        && val
+            .get("formats")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+
+    if !is_single_entry_playlist {
+        return val;
+    }
+
+    let parent_extractor_key = val.get("extractor_key").cloned();
+    let parent_extractor = val.get("extractor").cloned();
+    let parent_uploader = val.get("uploader").or_else(|| val.get("channel")).cloned();
+    let parent_webpage_url = val.get("webpage_url").cloned();
+    let parent_title = val.get("title").cloned();
+
+    let Some(mut entry) = val
+        .get_mut("entries")
+        .and_then(|v| v.as_array_mut())
+        .and_then(|arr| arr.pop())
+    else {
+        return val;
+    };
+
+    if let Some(obj) = entry.as_object_mut() {
+        let missing_or_empty = |obj: &serde_json::Map<String, Value>, key: &str| {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        };
+        if missing_or_empty(obj, "extractor_key") {
+            if let Some(v) = parent_extractor_key {
+                obj.insert("extractor_key".to_string(), v);
+            }
+        }
+        if missing_or_empty(obj, "extractor") {
+            if let Some(v) = parent_extractor {
+                obj.insert("extractor".to_string(), v);
+            }
+        }
+        if missing_or_empty(obj, "uploader") && missing_or_empty(obj, "channel") {
+            if let Some(v) = parent_uploader {
+                obj.insert("uploader".to_string(), v);
+            }
+        }
+        if missing_or_empty(obj, "webpage_url") {
+            if let Some(v) = parent_webpage_url {
+                obj.insert("webpage_url".to_string(), v);
+            }
+        }
+        if missing_or_empty(obj, "title") {
+            if let Some(v) = parent_title {
+                obj.insert("title".to_string(), v);
+            }
+        }
+    }
+
+    entry
+}
+
 /// Inspects any web media URL, playlist/multi-P collection, or direct `.m3u8` / `.mpd` stream via `yt-dlp`.
 /// Note: DRM-encrypted streams are explicitly rejected and unsupported. Supports mid-flight cancellation.
 pub async fn inspect_web_stream(
@@ -91,9 +162,12 @@ pub async fn inspect_web_stream(
     if !eff_proxy.is_empty() {
         cmd.arg("--proxy").arg(&eff_proxy);
     }
-    if req.use_cookies {
-        apply_cookie_args(&mut cmd, settings, runtime_cookie_path);
-    }
+    // Keep isolated temp cookie copy alive across the entire yt-dlp invocation
+    let _cookie_guard = if req.use_cookies {
+        Some(apply_ytdlp_cookie_args(&mut cmd, settings, runtime_cookie_path))
+    } else {
+        None
+    };
     if let Some(ref r) = req.referer {
         if !r.trim().is_empty() {
             cmd.arg("--referer").arg(r.trim());
@@ -171,8 +245,9 @@ pub async fn inspect_web_stream(
         ));
     }
 
-    let val: Value = serde_json::from_slice(&stdout_bytes)
+    let raw_val: Value = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| format!("Failed to parse yt-dlp metadata JSON: {}", e))?;
+    let val = unwrap_single_playlist_entry(raw_val);
 
     let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
         && val.get("entries").and_then(|v| v.as_array()).map(|a| a.len() > 1).unwrap_or(false);
@@ -395,5 +470,34 @@ mod tests {
         // Highest bitrate audio first
         assert_eq!(audios.len(), 2);
         assert_eq!(audios[0].format_id, "251");
+    }
+
+    #[test]
+    fn test_unwrap_single_playlist_entry() {
+        let raw = json!({
+            "_type": "playlist",
+            "extractor_key": "Twitter",
+            "uploader": "demo_user",
+            "webpage_url": "https://x.com/demo_user/status/1234567890",
+            "entries": [
+                {
+                    "id": "1234567890",
+                    "title": "Single tweet video",
+                    "duration": 42.0,
+                    "thumbnail": "https://pbs.twimg.com/thumb.jpg",
+                    "formats": [
+                        {"format_id": "http-2176", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720}
+                    ]
+                }
+            ]
+        });
+        let unwrapped = unwrap_single_playlist_entry(raw);
+        assert_eq!(unwrapped.get("id").and_then(|v| v.as_str()), Some("1234567890"));
+        assert_eq!(unwrapped.get("extractor_key").and_then(|v| v.as_str()), Some("Twitter"));
+        assert_eq!(unwrapped.get("uploader").and_then(|v| v.as_str()), Some("demo_user"));
+        assert_eq!(
+            unwrapped.get("formats").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1)
+        );
     }
 }

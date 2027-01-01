@@ -104,8 +104,8 @@ async fn probe_version(path: &Path, args: &[&str]) -> String {
     cmd.args(args);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    match cmd.output().await {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
             .unwrap_or("installed")

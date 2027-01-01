@@ -204,9 +204,25 @@ pub fn normalize_netscape_cookies(content: &str) -> String {
     }
 }
 
+fn sanitize_cookie_value(raw: &str, key_name: &str) -> String {
+    let mut s = raw.trim().trim_end_matches(';').trim();
+    if let Some((k, v)) = s.split_once('=') {
+        if k.trim().eq_ignore_ascii_case(key_name) {
+            s = v.trim();
+        }
+    }
+    s.trim_matches('"')
+        .trim_matches('\'')
+        .trim_end_matches(';')
+        .trim()
+        .to_string()
+}
+
 /// Builds a Netscape cookies.txt snippet from user-pasted X `auth_token` and `ct0`.
 pub fn build_x_netscape_cookies(auth_token: &str, ct0: &str) -> String {
     let exp = 2147483647u64;
+    let auth = sanitize_cookie_value(auth_token, "auth_token");
+    let csrf = sanitize_cookie_value(ct0, "ct0");
     format!(
         "# Netscape HTTP Cookie File\n\
          .x.com\tTRUE\t/\tTRUE\t{exp}\tauth_token\t{auth}\n\
@@ -214,8 +230,8 @@ pub fn build_x_netscape_cookies(auth_token: &str, ct0: &str) -> String {
          .twitter.com\tTRUE\t/\tTRUE\t{exp}\tauth_token\t{auth}\n\
          .twitter.com\tTRUE\t/\tTRUE\t{exp}\tct0\t{ct0}\n",
         exp = exp,
-        auth = auth_token.trim(),
-        ct0 = ct0.trim(),
+        auth = auth,
+        ct0 = csrf,
     )
 }
 
@@ -278,5 +294,14 @@ mod tests {
         let s2 = inspect_netscape_cookies(guest_only);
         assert_eq!(s2.x_cookie_count, 1);
         assert!(!s2.has_x_auth_token);
+
+        let built = build_x_netscape_cookies(" auth_token=\"tok_abc\"; ", "\"ct0=csrf_xyz\";");
+        assert!(built.contains("\tauth_token\ttok_abc\n"));
+        assert!(built.contains("\tct0\tcsrf_xyz\n") || built.contains("csrf_xyz"));
+        let built2 = build_x_netscape_cookies("auth_token=\"tok_123\";", "ct0=\"csrf_456\";");
+        let s3 = inspect_netscape_cookies(&built2);
+        assert!(s3.has_x_auth_token && s3.has_x_ct0);
+        assert!(built2.contains("\tauth_token\ttok_123\n"));
+        assert!(built2.contains("\tct0\tcsrf_456\n"));
     }
 }

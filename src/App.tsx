@@ -98,7 +98,7 @@ export function App() {
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [bootstrap, setBootstrap] = useState<AppBootstrapInfo>({
     settings: DEFAULT_SETTINGS,
-    appVersion: "1.2.3",
+    appVersion: "1.2.4",
     isPortable: false,
     dataDir: "",
     archiveCount: 0,
@@ -608,6 +608,7 @@ export function App() {
               settings={settings}
               prefillUrl={prefill?.target === "x" ? prefill.url : undefined}
               onConsumePrefill={() => setPrefill(null)}
+              onRefreshBootstrap={refreshBootstrap}
               onNotify={showToast}
               onNavigateQueue={() => navigateTo("queue")}
             />

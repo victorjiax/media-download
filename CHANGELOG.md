@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.2.4] - 2027-01-01
+
+### Fixed
+- **Browser Cookie Extraction & Persistent Saving Completely Repaired** (`x_adapter.rs`, `commands.rs`, `utils.rs`):
+  - **Root cause #1 (`gallery-dl` `--dump-json` never saves exported cookies)**: Replaced `--dump-json` (`DataJob`) with `--simulate --cookies-from-browser <browser> --cookies-export <tmp> http://0/file.jpg` (`SimulationJob` -> `cookies_store()`) and added 20s subprocess timeouts plus a clean `yt-dlp` fallback (`--skip-download --ignore-errors --cookies <tmp> http://0/`).
+  - **Root cause #2 (Live Firefox login cookies in SQLite WAL)**: Added a **Pure-Rust Firefox Live WAL Cookie Reader** (`rusqlite`) that snapshots `cookies.sqlite` together with `-wal` and `-shm` across all profiles sorted by newest modification time, capturing freshly logged-in X `auth_token` + `ct0` sessions immediately without closing Firefox.
+  - **Root cause #3 (Auto-capture when fetching directly from X page)**: `fetch_x_media` now fail-soft auto-extracts and encrypts browser cookies via DPAPI if the user logged in and jumped straight to fetching without first clicking Save in Settings, immediately refreshing the sidebar `X Cookie` indicator.
+  - **Root cause #4 (`yt-dlp` corrupting shared `cookies.runtime.txt`)**: Added RAII `ScopedCookieCopy` (`apply_ytdlp_cookie_args`) so every `yt-dlp` process uses an isolated temporary copy that cleans up on drop, and passed `-o cookies-update=false` to `gallery-dl` so concurrent tasks never race or erase `auth_token`.
+  - **Token Paste Sanitization**: Automatically strips pasted quotes, `auth_token=` / `ct0=` prefixes, and trailing semicolons in Quick Token Paste.
+- **Single-Tweet X Video Fetch & Download Overhaul** (`x_adapter.rs`, `scheduler.rs`, `web_adapter.rs`, `XPage.tsx`, `commands.rs`):
+  - Canonicalizes `/video/1`, `/photo/1`, `/statuses/`, query params, and `fxtwitter` / `vxtwitter` / `fixupx` URLs into clean `https://x.com/<user_or_i>/status/<id>` targets and bypasses creator date filters on single-tweet fetches.
+  - Added automatic **`yt-dlp` single-tweet fallback** (including anonymous syndication retry when cookies fail on public tweets) whenever `gallery-dl` is missing, errors, or returns no videos, supporting multi-video tweets via `--playlist-items <n>`.
+  - Fixed `yt-dlp` crashes on X / `.m3u8` downloads by defaulting `embedMetadata` to `false` for X tasks, never passing `--embed-thumbnail` on raw HLS or X tasks, auto-attaching `--referer https://x.com/`, and escaping literal `%` -> `%%` in output templates.
+  - Broadened X direct-HTTP -> `yt-dlp` fallback to recover from *any* non-cancel failure (expired signed URLs, 401/403/404/410, timeouts, `text/html` error pages, or 0-byte responses).
+  - Unwrapped single-entry `_type == "playlist"` JSON in **Web Streams** (`unwrap_single_playlist_entry`) so single-video tweets/TikTok/Bilibili posts display full video/audio format selectors and metadata.
+  - **X Page Single-Tweet UX**: Auto-resets hiding filters and auto-selects fetched single-tweet media so the floating **Add to Queue** bar appears immediately for 1-click download.
+- **Livestream Stop Race, Cache Healing, Batch Title Persistence & Engine Probe Timeout** (`scheduler.rs`, `db.rs`, `engines.rs`):
+  - Fixed `stop_task` with `graceful_finalize=true` so it lets the background worker finish lossless FFmpeg `.ts -> .mp4` remuxing before marking the task `done`.
+  - Updated `save_x_media_items` `ON CONFLICT` to refresh `media_type`, `thumb_url`, `resolution`, `duration_sec`, and `title` so stale misclassified cache items self-heal on re-fetch.
+  - Updated `upsert_task` `ON CONFLICT` to persist dynamically resolved batch Web `MVTITLE:` titles into SQLite.
+  - Added a `10s` timeout around engine `--version` probes so Windows Defender cold scans never hang the Engine Manager.
+
+---
+
 ## [v1.2.3] - 2027-01-01
 
 ### Fixed

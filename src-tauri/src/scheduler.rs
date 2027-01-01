@@ -4,7 +4,7 @@ use crate::engines::resolve_engine_path;
 use crate::proxy_media::{apply_media_referer, build_streaming_http_client, resolve_effective_proxy};
 use crate::tg_adapter::TgSidecar;
 use crate::utils::{dedup_path, render_output_path, sanitize_segment, NamingVars};
-use crate::x_adapter::apply_cookie_args;
+use crate::x_adapter::apply_ytdlp_cookie_args;
 use chrono::Utc;
 use futures_util::StreamExt;
 use regex::Regex;
@@ -220,6 +220,12 @@ impl DownloadScheduler {
             }
         }
 
+        // For graceful livestream stop, let the background worker finish stopping yt-dlp and
+        // remuxing `.ts -> .mp4` before transitioning the task to `done` with the final path!
+        if graceful_finalize {
+            return Ok(());
+        }
+
         if let Some(mut task) = db.get_task(task_id)? {
             // Only send cancel RPC to Go TG sidecar if this is actually a Telegram task
             if task.platform == "TG" {
@@ -314,14 +320,12 @@ impl DownloadScheduler {
                     )
                     .await;
 
-                    // Automatic fallback for expired X CDN URLs (HTTP 403/404/410):
-                    // Re-resolve the original tweet via yt-dlp + saved cookies so cached X videos always download!
+                    // Automatic fallback for failed X CDN direct URLs (expired tokens, 401/403/404/410,
+                    // HTML error pages, or interrupted CDN streams): re-resolve the original tweet via yt-dlp!
                     match direct_res {
                         Err(ref err_s)
                             if task.platform == "X"
-                                && (err_s.contains("403")
-                                    || err_s.contains("404")
-                                    || err_s.contains("410")) =>
+                                && !err_s.to_lowercase().contains("paused or canceled") =>
                         {
                             let tweet_url = opts
                                 .get("tweetUrl")
@@ -345,6 +349,7 @@ impl DownloadScheduler {
                                     "mode": "merge",
                                     "useCookies": true,
                                     "embedMetadata": false,
+                                    "playlistItem": opts.get("playlistItem").cloned().unwrap_or(Value::Null),
                                     "caption": opts.get("caption").cloned().unwrap_or(Value::Null),
                                     "publishDate": opts.get("publishDate").cloned().unwrap_or(Value::Null),
                                 });
@@ -503,6 +508,16 @@ async fn run_direct_http_download(
     if !resp.status().is_success() && resp.status().as_u16() != 206 {
         return Err(format!("HTTP status {}", resp.status()));
     }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.to_lowercase();
+        if ct_lower.starts_with("text/html") || ct_lower.starts_with("application/json") {
+            return Err(format!("HTTP returned non-media content-type: {}", ct));
+        }
+    }
 
     let total = resp
         .content_length()
@@ -568,6 +583,10 @@ async fn run_direct_http_download(
 
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
+    if downloaded == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err("Downloaded empty 0-byte file from media server".to_string());
+    }
     fs::rename(&part_path, &out_path).map_err(|e| format!("Finalize file failed: {}", e))?;
 
     // Optional X GIF MP4 -> True .gif conversion via FFmpeg
@@ -596,6 +615,12 @@ async fn run_direct_http_download(
     }
 
     Ok(out_path.to_string_lossy().to_string())
+}
+
+/// Escapes literal `%` characters in a filesystem path so `yt-dlp -o` does not interpret
+/// them as Python format placeholders (e.g. a tweet title containing `100%`).
+pub fn escape_ytdlp_template_path(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
 }
 
 /// Runs `yt-dlp` (+ FFmpeg) for Universal Web Streaming, audio extraction, simultaneous video+audio,
@@ -628,9 +653,14 @@ async fn run_ytdlp_download(
     let video_format = opts.get("videoFormat").and_then(|v| v.as_str()).unwrap_or("");
     let audio_format = opts.get("audioFormat").and_then(|v| v.as_str()).unwrap_or("");
     let audio_codec = opts.get("audioCodec").and_then(|v| v.as_str()).unwrap_or("m4a");
-    let embed_meta = opts.get("embedMetadata").and_then(|v| v.as_bool()).unwrap_or(true);
+    let default_embed = task.platform != "X";
+    let embed_meta = opts
+        .get("embedMetadata")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default_embed);
     let download_subs = opts.get("downloadSubs").and_then(|v| v.as_bool()).unwrap_or(false);
     let use_auto_title = opts.get("useAutoTitle").and_then(|v| v.as_bool()).unwrap_or(false);
+    let playlist_item = opts.get("playlistItem").and_then(|v| v.as_u64());
 
     let ffmpeg_path = resolve_engine_path("ffmpeg", &settings.custom_ffmpeg_path, &paths.engines_dir);
     let has_ffmpeg = ffmpeg_path.is_some();
@@ -646,6 +676,12 @@ async fn run_ytdlp_download(
         .arg("--progress-template")
         .arg("MVPROG:%(progress._percent_str)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s");
 
+    if let Some(item_idx) = playlist_item {
+        if item_idx > 0 {
+            cmd.arg("--playlist-items").arg(item_idx.to_string());
+        }
+    }
+
     if settings.speed_limit_kbps > 0 {
         cmd.arg("--limit-rate").arg(format!("{}K", settings.speed_limit_kbps));
     }
@@ -658,15 +694,28 @@ async fn run_ytdlp_download(
             cmd.arg("--ffmpeg-location").arg(ff_dir);
         }
     }
-    if opts.get("useCookies").and_then(|v| v.as_bool()).unwrap_or(true) {
-        apply_cookie_args(&mut cmd, settings, &paths.runtime_cookie_path);
-    }
+    // Use isolated per-process copy of cookies.runtime.txt so yt-dlp's save_cookies() on exit
+    // never races with concurrent downloads or mutates the master runtime cookie file.
+    let _cookie_guard = if opts.get("useCookies").and_then(|v| v.as_bool()).unwrap_or(true) {
+        Some(apply_ytdlp_cookie_args(&mut cmd, settings, &paths.runtime_cookie_path))
+    } else {
+        None
+    };
 
-    // Custom Referer / UA / Headers for anti-403 .m3u8 streams
-    if let Some(referer) = opts.get("referer").and_then(|v| v.as_str()) {
-        if !referer.trim().is_empty() {
-            cmd.arg("--referer").arg(referer.trim());
-        }
+    // Custom Referer / UA / Headers for anti-403 .m3u8 streams (and auto Referer for X/Twitter streams)
+    let explicit_referer = opts
+        .get("referer")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(referer) = explicit_referer {
+        cmd.arg("--referer").arg(referer);
+    } else if task.platform == "X"
+        || task.source_url.contains("twimg.com")
+        || task.source_url.contains("x.com/")
+        || task.source_url.contains("twitter.com/")
+    {
+        cmd.arg("--referer").arg("https://x.com/");
     }
     if let Some(ua) = opts.get("userAgent").and_then(|v| v.as_str()) {
         if !ua.trim().is_empty() {
@@ -709,9 +758,10 @@ async fn run_ytdlp_download(
         }
     }
 
+    let is_raw_hls = task.source_url.to_lowercase().contains(".m3u8");
     if embed_meta && !task.is_livestream {
         cmd.arg("--add-metadata");
-        if has_ffmpeg {
+        if has_ffmpeg && !is_raw_hls && task.platform != "X" {
             cmd.arg("--embed-thumbnail");
         }
     }
@@ -727,14 +777,13 @@ async fn run_ytdlp_download(
     let live_ts_path = out_path.with_extension("ts");
     let output_template = if task.is_livestream {
         cmd.arg("--live-from-start").arg("--hls-use-mpegts");
-        live_ts_path.clone()
+        escape_ytdlp_template_path(&live_ts_path)
     } else if use_auto_title {
-        out_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("%(title).80s [%(id)s].%(ext)s")
+        let dir_escaped = escape_ytdlp_template_path(out_path.parent().unwrap_or_else(|| Path::new(".")));
+        format!("{}{}%(title).80s [%(id)s].%(ext)s", dir_escaped, std::path::MAIN_SEPARATOR)
     } else {
-        out_path.with_extension("%(ext)s")
+        let stem_path = out_path.with_extension("");
+        format!("{}.%(ext)s", escape_ytdlp_template_path(&stem_path))
     };
 
     cmd.arg("-o").arg(&output_template).arg(&task.source_url);
@@ -1022,5 +1071,14 @@ mod tests {
         );
         assert_eq!(parse_publish_date_parts(""), None);
         assert_eq!(parse_publish_date_parts("invalid"), None);
+    }
+
+    #[test]
+    fn test_escape_ytdlp_template_path() {
+        let p = Path::new("/downloads/100% real %(title)s/clip 50%.mp4");
+        assert_eq!(
+            escape_ytdlp_template_path(p),
+            "/downloads/100%% real %%(title)s/clip 50%%.mp4"
+        );
     }
 }

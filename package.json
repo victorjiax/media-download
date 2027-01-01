@@ -1,7 +1,7 @@
 {
   "name": "mediadownload",
   "private": true,
-  "version": "1.2.3",
+  "version": "1.2.4",
   "license": "MIT",
   "type": "module",
   "description": "Personal media archiver & offline downloader for X (Twitter), Telegram, and web streams.",

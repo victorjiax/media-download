@@ -213,7 +213,7 @@ export const en: Dict = {
   },
   settings: {
     cookieTitle: "X / Web Login & Cookie Auth",
-    cookieAbeNote: "Pulling browser cookies verifies an active X session (auth_token) and saves it locally with Windows DPAPI encryption so future fetches work even while browsers are open. Note: Windows Chrome/Edge 127+ v20 App-Bound Encryption may block direct extraction — use Firefox, Import cookies.txt, or Quick Token Paste.",
+    cookieAbeNote: "Pulling browser cookies verifies an active X session (auth_token) and saves it locally with Windows DPAPI encryption across restarts. Firefox supports instant live extraction without closing the browser; if Windows Chrome/Edge 127+ blocks direct extraction (v20 App-Bound Encryption or file lock), close the browser and retry, or use Import cookies.txt / Quick Token Paste.",
     cookieTabBrowser: "Pull from Browser",
     cookieTabFile: "Import cookies.txt",
     cookieTabToken: "Quick Token Paste",
